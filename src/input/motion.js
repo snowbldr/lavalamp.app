@@ -5,6 +5,11 @@ export function createMotionInput () {
   let heard = false
   let events = 0 // devicemotion events received, so the panel can say whether the sensor speaks at all
   let asked = false
+  // Down on the glass itself (x right, y down the screen as the phone's own portrait has it, whatever the browser has
+  // turned the page to), smoothed, and how far the screen leans from lying flat: lean is the sine of the screen's
+  // tilt from horizontal, 0 flat on a table, 1 upright. For the phone's tilt (app.js).
+  const glass = { x: 0, y: 1, lean: 0, heard: false, at: 0 }
+  const GLASS_EASE = 0.12 // seconds: the sensor's own jitter smoothed out, a turn of the hand still followed at once
 
   // Rotate a device-frame vector (x right, y up the screen) into page coordinates (x right, y down),
   // allowing for the browser having already turned the page to match the device.
@@ -24,6 +29,20 @@ export function createMotionInput () {
       acceleration[1] += py
     }
     const g = event.accelerationIncludingGravity
+    if (g && (g.x || g.y || g.z)) {
+      // At rest g points away from the ground, so down on the glass is (-x, +y) in the page's y down coordinates.
+      const now = performance.now()
+      const share = glass.heard ? 1 - Math.exp(-Math.min(0.5, (now - glass.at) / 1000) / GLASS_EASE) : 1
+      const gx = -(g.x || 0), gy = g.y || 0
+      const all = Math.hypot(gx, gy, g.z || 0)
+      if (all > 1) {
+        const flat = Math.hypot(gx, gy)
+        glass.lean += (flat / all - glass.lean) * share
+        if (flat > 0.05) { glass.x += (gx / flat - glass.x) * share; glass.y += (gy / flat - glass.y) * share }
+        glass.heard = true
+        glass.at = now
+      }
+    }
     if (g && (g.x || g.y)) {
       // At rest this vector points away from the ground, so down is its opposite.
       const [px, py] = toPage(-(g.x || 0), -(g.y || 0))
@@ -55,6 +74,8 @@ export function createMotionInput () {
       if (Math.abs(y) > Math.abs(x) + margin) return y > 0 ? 'bottom' : 'top'
       return current
     },
+    // Down on the glass and the screen's lean from flat (see glass), heard once a motion event has said anything.
+    glass () { const l = Math.hypot(glass.x, glass.y) || 1; return { x: glass.x / l, y: glass.y / l, lean: glass.lean, heard: glass.heard } },
     // iOS only delivers motion events after the page asks, and only from inside a user gesture
     // that counts (a touchend or a click: a pointerup on the lamp, which takes its own touches, does
     // not, and the ask is refused without a prompt). Resolves true once there is an answer, either

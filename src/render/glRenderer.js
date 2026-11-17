@@ -1,5 +1,6 @@
 import { drawCooling, drawCups, drawFlow, drawHeater, heatColor, paletteKey } from './overlays.js'
 import { createDye } from './dye.js'
+import { invertAffine } from '../sim/carry.js'
 import { createStaticColors } from './staticColors.js'
 const CULL_MARGIN = 48 // window px past the edge a drawn disc and its blur can still reach
 
@@ -177,7 +178,7 @@ export function createGlRenderer (canvas, look) {
   // the lamp's size and turn.
   const overlay = document.createElement('canvas')
   const overlayContext = overlay.getContext('2d')
-  Object.assign(overlay.style, { position: 'absolute', left: '50%', top: '50%', pointerEvents: 'none', transition: 'transform 0.4s' })
+  Object.assign(overlay.style, { position: 'absolute', left: '50%', top: '50%', pointerEvents: 'none' })
   let overlayShown = false
 
   // Heat colours per temperature step, rebuilt when the palette changes.
@@ -194,7 +195,11 @@ export function createGlRenderer (canvas, look) {
   const profile = { discs: 0, dye: 0, smooth: 0, composite: 0, overlays: 0 }
   const now = () => (look.profile ? performance.now() : 0)
 
-  function resize (newWidth, newHeight) {
+  // map: how the lamp was carried to this size (sim/carry.js), so the streamers and the dealt colours go with the lava;
+  // none for a change of Pixels alone, which only resamples the streamers.
+  function resize (newWidth, newHeight, map = null, reborn = null) {
+    if (map) { dye.carry(invertAffine(map)); statics.carry(map) }
+    statics.reborn(reborn)
     lampWidth = newWidth
     lampHeight = newHeight
     scale = Math.min(1, Math.sqrt(PIXEL_BUDGET * (look.pixels > 0 ? look.pixels : 1) / (newWidth * newHeight)))

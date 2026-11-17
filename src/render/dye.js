@@ -166,6 +166,29 @@ void main () {
   gl_FragColor = min(vec4(1.0), c);
 }`
 
+// The carry: the old dye sampled into new targets when the lamp's size or bitmap changes, so the streamers go on
+// where they were rather than starting again from nothing (Robert: "it's kind of lame when the screen rotates and all
+// the lava gets jostled and the streamers reset"). uMap takes a new lamp px back to the old one (the inverse of the
+// map the lava was carried by, carry.js), so a stretch stretches the dye with the lava and a turn turns it.
+const CARRY_FRAGMENT = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec2 vUv;
+uniform sampler2D uDye;
+uniform vec2 uNew;
+uniform vec2 uOld;
+uniform vec3 uMapX;
+uniform vec3 uMapY;
+void main () {
+  vec3 p = vec3(vUv.x * uNew.x, (1.0 - vUv.y) * uNew.y, 1.0);
+  vec2 old = vec2(dot(uMapX, p), dot(uMapY, p));
+  vec2 uv = vec2(old.x / uOld.x, 1.0 - old.y / uOld.y);
+  gl_FragColor = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 ? vec4(0.0) : texture2D(uDye, uv);
+}`
+
 export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
   const halfFloat = gl.getExtension('OES_texture_half_float')
   const halfLinear = gl.getExtension('OES_texture_half_float_linear')
@@ -178,6 +201,9 @@ export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
   let half = false
   let current = 0
   let lastAt = 0
+  let lamp = null // the lamp px the dye covers, as of the last step: { w, h }
+  let pending = null // a carry waiting for the next step's targets: { map } (new lamp px to old), see carry
+  let carryProgram = null
 
   const locate = (program, names) => Object.fromEntries(names.map(n => [n, n[0] === 'a' ? gl.getAttribLocation(program, n) : gl.getUniformLocation(program, n)]))
   function ensurePrograms () {
@@ -200,8 +226,13 @@ export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     return t
   }
-  function ensureTargets (w, h) {
-    if (targets && w === dw && h === dh) return
+  function ensureTargets (w, h, lampW, lampH) {
+    const carried = pending
+    pending = null
+    if (targets && w === dw && h === dh && !carried) return
+    // The old dye, kept until it is sampled into the new targets.
+    const old = targets ? { texture: targets[current].texture, rest: targets, velocity, lamp } : null
+    if (old) { targets = null; velocity = null }
     dispose(true)
     dw = w; dh = h
     targets = [0, 1].map(() => ({ texture: texture(gl.LINEAR), framebuffer: gl.createFramebuffer() }))
@@ -228,7 +259,36 @@ export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
     velocity = texture(gl.NEAREST) // 16 bit velocities in byte pairs, filtered in the shader (ADVECT_FRAGMENT)
     current = 0
     lastAt = 0
+    if (old) {
+      if (old.lamp) carryInto(old, carried ? carried.map : { a: 1, b: 0, c: 0, d: 0, e: 1, f: 0 }, lampW, lampH)
+      for (const t of old.rest) { gl.deleteTexture(t.texture); gl.deleteFramebuffer(t.framebuffer) }
+      if (old.velocity) gl.deleteTexture(old.velocity)
+    }
   }
+  function carryInto (old, m, lampW, lampH) {
+    if (!carryProgram) {
+      const program = link(quadVertex, CARRY_FRAGMENT)
+      carryProgram = { program, loc: locate(program, ['aPosition', 'uDye', 'uNew', 'uOld', 'uMapX', 'uMapY']) }
+    }
+    const { program, loc } = carryProgram
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targets[current].framebuffer)
+    gl.viewport(0, 0, dw, dh)
+    gl.disable(gl.BLEND)
+    gl.useProgram(program)
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer)
+    gl.enableVertexAttribArray(loc.aPosition)
+    gl.vertexAttribPointer(loc.aPosition, 2, gl.FLOAT, false, 0, 0)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, old.texture)
+    gl.uniform1i(loc.uDye, 0)
+    gl.uniform2f(loc.uNew, lampW, lampH)
+    gl.uniform2f(loc.uOld, old.lamp.w, old.lamp.h)
+    gl.uniform3f(loc.uMapX, m.a, m.b, m.c)
+    gl.uniform3f(loc.uMapY, m.d, m.e, m.f)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+  }
+  // The lamp was carried (carry.js) by `map` (old lamp px to new): the next step samples the old dye through its inverse.
+  function carry (inverse) { if (targets) pending = { map: inverse } }
   // keepPrograms: a resize only; off drops everything.
   function dispose (keepPrograms = false) {
     if (targets) for (const t of targets) { gl.deleteTexture(t.texture); gl.deleteFramebuffer(t.framebuffer) }
@@ -240,6 +300,7 @@ export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
       gl.deleteProgram(programs.advect); gl.deleteProgram(programs.stamp); gl.deleteProgram(programs.draw)
       programs = null
     }
+    if (!keepPrograms) { lamp = null; pending = null; if (carryProgram) { gl.deleteProgram(carryProgram.program); carryProgram = null } }
   }
 
   // After the metaball pass has filled vertexBuffer with this frame's drawn particles. bitmap: the
@@ -250,7 +311,8 @@ export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
   // field as the composite reads its colour (premultiplied, the lamp's bitmap size), for the stamp's colour and cover.
   function step ({ width, height, lampWidth, lampHeight, scale, view, field, dt, fade, curve = 0, cut = 0, stamp, vertexBuffer, prevBuffer, drawn, lava }) {
     ensurePrograms()
-    ensureTargets(Math.max(1, Math.round(width * DYE_SCALE)), Math.max(1, Math.round(height * DYE_SCALE)))
+    ensureTargets(Math.max(1, Math.round(width * DYE_SCALE)), Math.max(1, Math.round(height * DYE_SCALE)), lampWidth, lampHeight)
+    lamp = { w: lampWidth, h: lampHeight }
     const at = performance.now()
     const wall = lastAt ? Math.min(0.1, Math.max(0, (at - lastAt) / 1000)) : 1 / 60
     lastAt = at
@@ -340,5 +402,5 @@ export function createDye (gl, { link, quadVertex, quadBuffer, stride }) {
     gl.disable(gl.BLEND)
   }
 
-  return { step, draw, dispose, get allocated () { return !!targets } }
+  return { step, draw, dispose, carry, get allocated () { return !!targets } }
 }

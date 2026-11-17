@@ -13,6 +13,7 @@ import { createGloop } from './audio/gloop.js'
 import { createSpectrumView } from './render/spectrum.js'
 import { createMusic } from './audio/music.js'
 import { TURNS, lampSizeFor, lampToPage, pageToLamp, pageVectorToLamp } from './input/frame.js'
+import { affineOf, stretchMap } from './sim/carry.js'
 import { notify } from './ui/components.js'
 import { takeUpgrade, v1SettingsBanner } from './versions.js'
 import { createSettingsPanel } from './ui/settingsPanel.js'
@@ -214,6 +215,34 @@ const WINDOW_SHAKE_MAX = 160 // px owed at most
 const WINDOW_SHAKE_EASE = 0.12 // s over which a move is paid out
 // How long gravity has to point at a new edge before the lamp turns to it, in seconds.
 const TURN_DELAY = 0.6
+
+// A phone's tilt (Robert: "on mobile, the lava bottom should be determined by the rotation of the phone. That is, if
+// it's in the orientation someone would look at it while hold it. if it's lying flat on a table it would just pick the
+// screen bottom"). Phones only: a laptop with a sensor turns its floor by edges as it always has. The way down on the
+// glass is eased toward the sensor's over TILT_EASE seconds, so it never jumps; the floor (and its heat and pots) goes
+// to the edge nearest it once down is EDGE_SWITCH past that edge's own direction (10 degrees past the diagonal, so it
+// does not flap there), and what is left of the tilt leans the lava's buoyancy (params.downX, downY). Lying flat is a
+// lean under FLAT_ENTER (the sine of 25 degrees from horizontal) and stays flat until over FLAT_LEAVE (30 degrees),
+// so it does not flicker at the threshold; flat, down is the bottom of the screen as the page shows it.
+const TILT_EASE = 0.35
+const EDGE_SWITCH = 55 * Math.PI / 180
+const FLAT_ENTER = Math.sin(25 * Math.PI / 180)
+const FLAT_LEAVE = Math.sin(30 * Math.PI / 180)
+const EDGES = ['bottom', 'left', 'top', 'right'] // by quarter turns (frame.js TURNS)
+const wrapAngle = a => Math.atan2(Math.sin(a), Math.cos(a))
+// A phone or a tablet: a finger for a pointer and nothing to hover with (?phone in the address makes any browser one,
+// for trying it on a desktop).
+const isPhone = () => new URLSearchParams(window.location.search).has('phone') ||
+  !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches && window.matchMedia('(hover: none)').matches)
+// How many quarter turns the browser has turned the page from the phone's own portrait (screen.orientation, or
+// window.orientation on older iOS), clockwise on the glass as frame.js counts them: the same angle motion.js turns the
+// sensor by. window.__lamp.screenAngle (?hooks) stands in for it, for trying it on a desktop.
+const screenQuarter = () => {
+  const hook = window.__lamp && Number.isFinite(window.__lamp.screenAngle) ? window.__lamp.screenAngle : null
+  const o = window.screen && window.screen.orientation
+  const a = hook !== null ? hook : o && Number.isFinite(o.angle) ? o.angle : Number(window.orientation) || 0
+  return ((Math.round(a / 90) % 4) + 4) % 4
+}
 
 // The lamp is the whole window (it used to stop at 1000 px each way to keep the per pixel metaball
 // pass affordable; the performance work since made that unnecessary), turned in quarter turns so
@@ -459,11 +488,22 @@ export async function start () {
   // between the pots down a bit too to allow for that layer to be off screen"; "it'll look like
   // hidden magic not a weird un-natural layer"). Enough for a disc and its blur.
   const FLOOR_HIDDEN = 24
-  let edge = 'bottom' // the page edge the lamp's floor sits on
-  let turns = TURNS[edge]
+  // On a phone the lamp keeps its own frame on the glass (Robert: "it's kind of lame when the screen rotates and all the
+  // lava gets jostled and the streamers reset"): when the browser turns the page the lamp does not turn or resize with
+  // it; its canvas is turned back the other way by the same quarter turns, so the lava stays where it was on the glass,
+  // and the settings, which turn with the page, stay readable. screenTurns is the page's turn on the glass (always 0 off
+  // a phone, so a desktop is as it was), glassTurns the floor's, and turns, the two together, the lamp's on the page.
+  // The floor starts on the page's bottom edge.
+  const phone = isPhone()
+  let screenTurns = phone ? screenQuarter() : 0
+  let glassTurns = (4 - screenTurns) & 3
+  let edge = EDGES[glassTurns] // the edge of the glass (the page, off a phone) the lamp's floor sits on
+  let turns = (glassTurns + screenTurns) & 3
   let [pageWidth, pageHeight] = pageSize()
   let [width, height] = lampSizeFor(turns, pageWidth, pageHeight)
-  const lamp = canvas({ id: 'lavalamp', style: { transition: 'transform 0.4s' } })
+  // No transition on its turn: the lava is carried to stay put on the screen when the lamp turns, and a canvas swinging
+  // a quarter turn into place swung the lava with it.
+  const lamp = canvas({ id: 'lavalamp' })
   if (device) params.capacity = GPU_PARTICLES
   // Without WebGPU the simulation runs on a worker thread (see sim/cpuWorker.js), so the drawing
   // keeps the display's rate however long a step takes; ?mainthread keeps it on the page's thread.
@@ -1265,17 +1305,69 @@ export async function start () {
   })
   for (const event of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(event, () => fullscreen(inFullscreen()))
 
-  // Size the lamp to the page for the current turn, and keep the window-following defaults honest.
-  function fit () {
-    [pageWidth, pageHeight] = pageSize();
-    [width, height] = lampSizeFor(turns, pageWidth, pageHeight)
-    sim.resize(width, height + FLOOR_HIDDEN)
-    renderer.resize(width, height)
-    lamp.style.transform = `rotate(${turns * 90}deg)`
+  // Carry the lamp to a new size or frame: the window-following defaults moved to it (the count, gravity, the hottest
+  // lava, the radius), then the lava, its world, the streamers' dye, the dealt colours and the flies carried by `map`
+  // (sim/carry.js) with every temperature scaled as gravity was, so each blob stays as buoyant as it was, and the count
+  // met at once by copying lava where it is. Before, a resize set the new size and nothing else: the pool sat where it
+  // had been in px while the floor and the pots moved, the new count spawned as a slab on the floor, the streamers
+  // started again from nothing, and the lava burst for a second or two (measured on the GPU lamp, 1100 x 844 to 900 x
+  // 724: 180 px moved on average in 39 frames against 6 px with no resize).
+  function relayout (newWidth, newHeight, map) {
+    const gravityBefore = params.gravity
+    width = newWidth
+    height = newHeight
     refitDefaults(width, height)
+    const heat = gravityBefore > 0 && params.gravity > 0 ? params.gravity / gravityBefore : 1
+    sim.carry(width, height + FLOOR_HIDDEN, { map, heat, refill: true })
+    renderer.resize(width, height, map, sim.moved)
+    fireflies.carry(map)
+    iceFlies.carry(map)
+    Object.assign(readback, { reads: -1, prev: null, cur: null, tPrev: 0, tCur: 0 })
+    if (!sim.remote) remember()
+  }
+
+  // Size the lamp to the page for the current turn, and keep the window-following defaults honest. On a phone the
+  // page's turn on the glass is read again, so a turn of the browser turns the canvas back and leaves the lamp's size
+  // alone (or nearly: Safari's bars are not the same height both ways round, and that much is carried as a resize).
+  // The browser's size and its angle can arrive a moment apart, and a lamp whose long side would swap is the two
+  // disagreeing (a phone's glass never changes shape): that fit waits for the next, a tenth of a second on, five times
+  // at most, and then takes what it is given.
+  let fitted = false
+  let fitTimer = 0
+  let fitWaits = 0
+  function fit (force = false) {
+    const [pw, ph] = pageSize()
+    const screen = phone ? screenQuarter() : 0
+    const total = (glassTurns + screen) & 3
+    const [w, h] = lampSizeFor(total, pw, ph)
+    if (phone && fitted && !force && Math.abs(w - h) > 40 && Math.abs(width - height) > 40 && (w > h) !== (width > height)) {
+      if (!fitTimer) fitTimer = setTimeout(() => { fitTimer = 0; fitWaits++; fit(fitWaits >= 5) }, 100)
+      return
+    }
+    fitWaits = 0
+    pageWidth = pw
+    pageHeight = ph
+    screenTurns = screen
+    turns = total
+    lamp.style.transform = `rotate(${turns * 90}deg)`
+    if (!fitted) {
+      fitted = true
+      ;[width, height] = [w, h]
+      sim.resize(width, height + FLOOR_HIDDEN)
+      renderer.resize(width, height)
+      refitDefaults(width, height)
+      return
+    }
+    if (w === width && h === height) return
+    relayout(w, h, stretchMap(width, height + FLOOR_HIDDEN, w, h + FLOOR_HIDDEN))
   }
   fit()
-  window.addEventListener('resize', fit)
+  window.addEventListener('resize', () => fit())
+  if (phone) {
+    if (window.screen && window.screen.orientation && window.screen.orientation.addEventListener) window.screen.orientation.addEventListener('change', () => fit())
+    window.addEventListener('orientationchange', () => fit())
+  }
+  // Pixels alone: the bitmap resampled, the streamers carried across it.
   pixels.subscribe(() => renderer.resize(width, height))
   // Auto Pixels (see settings.js). The rungs are the budgets under the window's own size and
   // then that size exactly, so the top is 1:1 with the screen and not a round number (Robert:
@@ -1307,16 +1399,20 @@ export async function start () {
 
   // Turn the lamp so its floor is on `newEdge`, carrying every particle to where it was on the
   // page, so the lava stays put and gravity simply starts pulling it toward the new floor.
+  // The pots and bottles go to the new floor with the lava in them (sim/carry.js), so the heat stays at the bottom.
   function turnTo (newEdge) {
-    const before = { turns, pageWidth, pageHeight, width, height }
+    const before = { turns, width, height }
     edge = newEdge
-    turns = TURNS[edge]
-    fit()
-    sim.transform((x, y) => {
-      const [px, py] = lampToPage(before.turns, before.pageWidth, before.pageHeight, before.width, before.height, x, y)
-      return toLamp(px, py)
+    glassTurns = TURNS[edge]
+    turns = (glassTurns + screenTurns) & 3
+    const [w, h] = lampSizeFor(turns, pageWidth, pageHeight)
+    const map = affineOf((x, y) => {
+      const [px, py] = lampToPage(before.turns, pageWidth, pageHeight, before.width, before.height, x, y)
+      return pageToLamp(turns, pageWidth, pageHeight, w, h, px, py)
     })
-    if (!sim.remote) remember()
+    lamp.style.transform = `rotate(${turns * 90}deg)`
+    relayout(w, h, map)
+    if (phone) phoneDown() // the tilt left over, from the new floor's straight down, for the next step
   }
 
   // Keeping the screen awake. The browser's own Screen Wake Lock first (a secure context only),
@@ -1483,6 +1579,28 @@ export async function start () {
     tally.frames = 0; tally.sim = 0; tally.steps = 0; tally.render = 0; tally.music = 0; tally.span = 0; tally.phases = {}
   }
   let leaning = 0 // seconds gravity has pointed at an edge other than the current one
+  // A phone's way down on the glass (see TILT_EASE): its angle (x right, y down; the glass's bottom is pi / 2), eased
+  // toward the sensor's; whether it lies flat; when it was last eased. Returns the edge the floor wants, and leaves the
+  // rest of the tilt, from that floor's own straight down, on params.downX and downY in the lamp's frame (exactly 0
+  // and 1 within half a degree, so a phone held straight runs the tuned drift).
+  let downAngle = null
+  let lyingFlat = true
+  let downAt = 0
+  function phoneDown () {
+    const now = performance.now()
+    const dt = downAt ? Math.min(0.1, Math.max(0, (now - downAt) / 1000)) : 0
+    downAt = now
+    const g = motion.glass()
+    if (g.heard) lyingFlat = lyingFlat ? g.lean < FLAT_LEAVE : g.lean < FLAT_ENTER
+    const pageDown = Math.PI / 2 - screenTurns * Math.PI / 2
+    const target = motionNow() && g.heard && !lyingFlat ? Math.atan2(g.y, g.x) : pageDown
+    if (downAngle === null) downAngle = target
+    downAngle = wrapAngle(downAngle + wrapAngle(target - downAngle) * (1 - Math.exp(-dt / TILT_EASE)))
+    const off = wrapAngle(downAngle - (Math.PI / 2 + glassTurns * Math.PI / 2))
+    if (Math.abs(off) < Math.PI / 360) { params.downX = 0; params.downY = 1 } else { params.downX = -Math.sin(off); params.downY = Math.cos(off) }
+    if (Math.abs(off) <= EDGE_SWITCH) return edge
+    return EDGES[((Math.round((downAngle - Math.PI / 2) / (Math.PI / 2)) % 4) + 4) % 4]
+  }
   let lastScreen = null // the window's place on the screen last frame, for shaking it
   const shakeDebt = [0, 0] // px the lava still owes the window's moves, paid out smoothly
   // Frames a second for the panel: a counter and one string a second, nothing else.
@@ -1529,8 +1647,8 @@ export async function start () {
       shakeDebt[0] -= shakeDebt[0] * share
       shakeDebt[1] -= shakeDebt[1] * share
     }
-    // Gravity picks the floor.
-    const wanted = motionNow() ? motion.downEdge(edge) : 'bottom'
+    // Gravity picks the floor: on a phone by its tilt (phoneDown), elsewhere by edges as it always has.
+    const wanted = phone ? phoneDown() : motionNow() ? motion.downEdge(edge) : 'bottom'
     leaning = wanted === edge ? 0 : leaning + FRAME
     if (leaning >= TURN_DELAY) {
       leaning = 0

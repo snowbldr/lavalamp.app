@@ -37,7 +37,9 @@ export function createCanvasRenderer (canvas, look) {
   let lampHeight = 0
   let scale = 1 // bitmap pixels per window pixel, 1 or less
 
-  function resize (newWidth, newHeight) {
+  function resize (newWidth, newHeight, map = null, reborn = null) {
+    if (map) statics.carry(map)
+    statics.reborn(reborn)
     lampWidth = newWidth
     lampHeight = newHeight
     scale = Math.min(1, Math.sqrt(PIXEL_BUDGET / (newWidth * newHeight)))

@@ -103,6 +103,18 @@ export function createFireflies (s = TUNING) {
       return out
     },
     clear () { flies = []; glints = []; wait = 0 },
+    // The lamp carried to a new size or frame by the affine map m (carry.js): each fly's middle and point, and the glints
+    // waiting, go with the lava; each picks its target again from the next map of the lava.
+    carry (m) {
+      const at = (x, y) => [m.a * x + m.b * y + m.c, m.d * x + m.e * y + m.f]
+      for (const f of flies) {
+        if (Number.isFinite(f.cx)) [f.cx, f.cy] = at(f.cx, f.cy)
+        if (Number.isFinite(f.x)) [f.x, f.y] = at(f.x, f.y)
+        f.target = null
+        f.ver = -1
+      }
+      for (const g of glints) [g.x, g.y] = at(g.x, g.y)
+    },
     get flying () { return flies.length },
     get waiting () { return glints.length }, // glints held or waiting for a slot, for the room app.js keeps for them
     get flies () { return flies }, // for measuring: each fly's middle (cx, cy), point (x, y), dry, mode and target

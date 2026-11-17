@@ -2,6 +2,7 @@ import { SpatialHash } from './spatialHash.js'
 import { RELAX_CAP, findNeighbours, relax, reuseNeighbours, updatePressure, viscosity } from './fluid.js'
 import { nextTemperature } from './heat.js'
 import { random, randomBetween, randomNormal, randomRange } from './random.js'
+import { applyAffine, carryPoint, refill as refillCount, stretchMap } from './carry.js'
 
 // The spatial hash's cell is the interaction radius, so a neighbour query touches nine cells of
 // the right size whatever the radius. It was a fixed 50 px, tuned for the lamp's radius 60: at
@@ -1183,6 +1184,70 @@ export function createSimulation ({ width, height, params }) {
     }
   }
 
+  // Carry the lamp to a new size or frame (see carry.js): the lava through `map` (an affine map, the stretch of a
+  // resize or the turn of the floor to another edge) or from its bottle to the same bottle laid out again, the eddies,
+  // the pulses and the pump moved with it, every temperature times `heat` (gravity and the hottest lava follow the
+  // lamp's height, so a resize that moves them keeps each blob as buoyant as it was), and with `refill` the live count
+  // brought to the new target at once by copying lava where it already is (a particle beside a random one, with its
+  // heat) or taking random ones away, rather than by the spawn: a grown lamp laid its new lava as a slab on the floor
+  // and into the pots and the pool burst up through it; a shrunk one cut the last particles in cell order, which is
+  // the bottom of the pool.
+  function carry (newWidth, newHeight, { map = null, heat = 1, refill = false } = {}) {
+    const from = { width, height, floor: floorBottleList(), ceiling: ceilingBottleList() }
+    const reserveBefore = refill && !params.worldOnly ? reserveFill() : 0
+    const m = map || stretchMap(width, height, newWidth, newHeight)
+    resize(newWidth, newHeight)
+    const to = { width, height, floor: floorBottleList(), ceiling: ceilingBottleList() }
+    const { x, y } = state
+    const out = [0, 0]
+    for (let i = 0; i < alive; i++) {
+      carryPoint(x[i], y[i], from, to, m, out)
+      x[i] = out[0]
+      y[i] = out[1]
+      state.px[i] = out[0]
+      state.py[i] = out[1]
+    }
+    if (heat !== 1 && heat > 0) for (let i = 0; i < alive; i++) state.temp[i] *= heat
+    // Velocities and headings turn with the map's linear part; a stretch leaves them be.
+    const turnsFrame = m.b !== 0 || m.d !== 0
+    for (let i = 0; turnsFrame && i < alive; i++) {
+      const vx = state.vx[i]
+      const vy = state.vy[i]
+      state.vx[i] = m.a * vx + m.b * vy
+      state.vy[i] = m.d * vx + m.e * vy
+    }
+    for (const list of [eddies, drifting, pulses]) {
+      for (const w of list) {
+        const [nx, ny] = applyAffine(m, w.x, w.y)
+        w.x = nx
+        w.y = ny
+        if (turnsFrame && Number.isFinite(w.hx)) { const hx = w.hx; w.hx = m.a * hx + m.b * w.hy; w.hy = m.d * hx + m.e * w.hy }
+      }
+    }
+    if (plume) plume.x = applyAffine(m, plume.x, height)[0]
+    if (!refill || params.worldOnly) return
+    const target = Math.trunc(params.particleCount) + reserveFill()
+    if (target === alive) return
+    ensureCapacity(target)
+    const fields = Object.keys(state)
+    const s = Math.sqrt(spawnAreaNow / 0.866) * 0.3
+    alive = refillCount({
+      alive,
+      target,
+      isPot: i => state.y[i] > height,
+      potRatio: reserveBefore > 0 ? reserveFill() / reserveBefore : 1,
+      remove: j => { const last = alive - 1; if (j !== last) for (const f of fields) state[f][j] = state[f][last]; alive-- },
+      copy: (i, j) => {
+        for (const f of fields) state[f][i] = state[f][j]
+        state.x[i] = Math.max(0, Math.min(width, state.x[j] + (Math.random() - 0.5) * s))
+        state.y[i] = state.y[j] + (Math.random() - 0.5) * s
+        state.px[i] = state.x[i]
+        state.py[i] = state.y[i]
+        state.id[i] = nextId++
+      }
+    })
+  }
+
   // Sort the particle arrays into the hash's cell order, so that a particle's neighbours sit near
   // it in memory and the neighbour loops stop jumping about: at 50000 particles that was the
   // step, 125 ms with no single hot function left (Robert: "let's see if we can make it work at
@@ -1558,6 +1623,13 @@ export function createSimulation ({ width, height, params }) {
     const massK = layered && params.densityMass > 0 ? params.densityMass : 0
     const heatK = layered && params.densityHeat > 0 ? params.densityHeat : 0
     const clingK = params.densityCling > 0 ? params.densityCling : 0
+    // Which way buoyancy pulls, in the lamp's frame (params.downX, downY, a unit vector): a phone held at a tilt (app.js
+    // tilt; Robert: "on mobile, the lava bottom should be determined by the rotation of the phone"). Unset or (0, 1),
+    // straight down, the drift is exactly the tuned one. The floor's heat stays on the floor, which the lamp turns to the
+    // edge nearest the real down.
+    const downX = Number.isFinite(params.downX) ? params.downX : 0
+    const downY = Number.isFinite(params.downY) ? params.downY : 1
+    const tilted = downX !== 0 || downY !== 1
     for (let i = 0; i < alive; i++) {
       const place = layered ? (state.id[i] < placeById.length ? placeById[state.id[i]] : -1) : -1
       const scale = place >= 0 ? layerScale(place, layered, layerCenter, layerCurve, layerBands, layerReverse) : 1
@@ -1604,9 +1676,10 @@ export function createSimulation ({ width, height, params }) {
       const bottled = state.home[i] >= 0
       const stirX = bottled ? 0 : fx - stir * Math.sin(kx * x[i]) * Math.cos(ky * y[i]) + eddy[0] + finger[0]
       const stirY = bottled ? 0 : fy + vertical * Math.cos(kx * x[i]) * Math.sin(ky * y[i]) + eddy[1] + finger[1]
-      const driftX = 0
       const weight = place >= 0 ? gravity * scale : gravity
-      const driftY = Math.max(weight - temp[i], -liftCap * gravity)
+      const lift = Math.max(weight - temp[i], -liftCap * gravity)
+      const driftX = tilted ? lift * downX : 0
+      const driftY = tilted ? lift * downY : lift
       if (wobble > 0) {
         // Inertia (Robert, with a video of a real lamp: "it's that snap back effect. and the
         // stretchiness and jiggle. we don't have those... This is a miss in our physics
@@ -2202,6 +2275,7 @@ export function createSimulation ({ width, height, params }) {
       return { x: plume.x, width: plume.width, reach: PLUME_REACH * height, heat: PLUME_HEAT * s, push: PLUME_PUSH * s, tilt: plume.tilt || 0 }
     },
     transform,
+    carry,
     flowAt,
     overrideAt,
     heaterAt,

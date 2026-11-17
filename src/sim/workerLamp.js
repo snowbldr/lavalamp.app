@@ -88,8 +88,8 @@ export function createWorkerLamp ({ width, height, params, seed, frame, pace, wa
     state.x = s.x; state.y = s.y; state.vx = s.vx; state.vy = s.vy; state.temp = s.temp; state.id = s.id
     stepMs += (m.stepMs - stepMs) * 0.1
     steps++
-    width = m.width
-    height = m.height
+    // A state from before a carry or a turn has the old size: the page already has the new one.
+    if (m.generation === generation) { width = m.width; height = m.height }
     const w = m.world
     elements = w.elements
     flow = w.flow || null
@@ -147,6 +147,20 @@ export function createWorkerLamp ({ width, height, params, seed, frame, pace, wa
     },
     step () {}, // the worker steps itself
     resize (w, h) { width = w; height = h; worker.postMessage({ type: 'resize', width: w, height: h }) },
+    // The lamp carried to a new size or frame (simulation.js carry): done in the worker, with the params as they are now
+    // (the count and gravity follow the window, and the next frame's params would come after it); the states already
+    // here, and any on their way, are brought along by the map alone, as a turn's are.
+    carry (w, h, { map = null, heat = 1, refill = false } = {}) {
+      const m = map || { a: w / width, b: 0, c: 0, d: 0, e: h / height, f: 0 }
+      width = w; height = h
+      generation++
+      turns.push({ generation, map: m })
+      if (turns.length > 8) turns.shift()
+      if (latest) { apply(latest, m); latest.generation = generation }
+      if (previous) { apply(previous, m); previous.generation = generation }
+      sentParams = JSON.stringify(params)
+      worker.postMessage({ type: 'carry', width: w, height: h, map: m, heat, refill, params, generation })
+    },
     push (fx, fy) { push = push ? [push[0] + fx, push[1] + fy] : [fx, fy] },
     lightElement () { light++ },
     spawnEddy () { eddy++ },

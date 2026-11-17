@@ -231,5 +231,17 @@ export function createStaticColors () {
     return out
   }
 
-  return { begin, take, fly, placesNow }
+  // The lamp was carried to a new size (sim/carry.js): the dealt heights (or x) go with the lava, so lava born after it
+  // is ranked where it now is. A turn has no such map for one axis; the deal stands as it was.
+  function carry (m) {
+    if (!m || m.b !== 0 || m.d !== 0) return
+    const k = by === 'across' ? m.a : m.e
+    const o = by === 'across' ? m.c : m.f
+    for (let i = 0; i < tableN; i++) table[i] = table[i] * k + o
+  }
+
+  // Slots the lamp moved another particle into (the GPU lamp's carry, by index): dealt again, as a newborn is.
+  function reborn (keys) { if (keys) for (const k of keys) if (k < stamp.length) stamp[k] = 0 }
+
+  return { begin, take, fly, placesNow, carry, reborn }
 }

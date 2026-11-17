@@ -148,6 +148,12 @@ self.onmessage = ({ data: m }) => {
       sim.resize(m.width, m.height)
       cupsSent = null
       break
+    case 'carry': // the lamp to a new size or frame (simulation.js carry), with the page's params as they are now
+      if (m.params) Object.assign(params, m.params)
+      sim.carry(m.width, m.height, { map: m.map, heat: m.heat, refill: m.refill })
+      generation = m.generation
+      cupsSent = null
+      break
     case 'transform': {
       // An affine map (the lamp turning to a new floor), as six numbers.
       const { a, b, c, d, e, f } = m

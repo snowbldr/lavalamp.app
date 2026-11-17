@@ -1271,7 +1271,7 @@ export function createSettingsPanel () {
         pair('Firefly', Object.assign(toggle('firefly', firefly), { title: FIREFLY_ABOUT }), 'Ice fly', Object.assign(toggle('ice-fly', iceFly), { title: ICE_FLY_ABOUT })),
         hint(help, [
           ['Flow', 'Draw the stirring as arrows, like wind on a weather map.'],
-          ['Motion', 'The lava follows the device: shaking the phone or moving the browser window shoves it, and tilting a phone tilts which way is down. Off, down is always the bottom of the screen. While a music show plays, Motion rests unless the show turns it on (Effects, Flow, Motion).'],
+          ['Motion', 'The lava follows the device: shaking the phone or moving the browser window shoves it. On a phone the lava falls toward the real down as you hold it, the floor moving to the lowest edge; lying flat, down is the bottom of the screen. Off, down is always the bottom of the screen. While a music show plays, Motion rests unless the show turns it on (Effects, Flow, Motion).'],
           ['Fullscreen', 'Fills the whole screen with the lamp; Esc brings the browser back. On an iPhone the switch is a ?, which shows how to open the lamp full screen from the Home Screen.']
         ]),
         pair('Streamers', Object.assign(toggle('dyed-fluid', dyedFluid), { title: DYE_ABOUT })),

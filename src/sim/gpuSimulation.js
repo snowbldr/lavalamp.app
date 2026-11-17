@@ -35,6 +35,7 @@
 // density and relax repeat for each extra Settle pass.
 
 import { createSimulation, STIR_OVERRIDE } from './simulation.js'
+import { carryPoint, refill as refillCount, stretchMap } from './carry.js'
 
 const WORKGROUP = 64
 // CROWD: a shortcut where the lava is packed far past anything a lamp reaches by itself (Robert, 2026-11-08: "can we just
@@ -139,6 +140,10 @@ struct Params {
   densityMass: f32, // Density physics (simulation.js densityMass): Mass, Heat take and Cling, each 0 off as tuned
   densityHeat: f32,
   densityCling: f32,
+  downX: f32, // which way buoyancy pulls in the lamp's frame, a unit vector (simulation.js params.downX): a phone's tilt; (0, 1) as tuned
+  downY: f32,
+  tilted: f32, // 1 when down is not straight down, else the drift is exactly the tuned one
+  pad0: f32,
 }
 // A touch's own radius (px), heat (per step) and strength (simulation.js setTouches): writeParams
 // fills them with the lamp's touchRadius, touchHeat and touchStrength for a touch without its
@@ -468,7 +473,8 @@ fn drift(@builtin(global_invocation_id) id: vec3u) {
   // Layered (simulation.js layerScale): a placed particle's neutral buoyancy by its place on the colour gradient.
   var weight = P.gravity;
   if (P.layered > 0.0 && F[PLACE(i)] >= 0.0) { weight = P.gravity * layerS(i); }
-  let drift = vec2f(0.0, max(weight - t, -P.liftCap * P.gravity));
+  let lift = max(weight - t, -P.liftCap * P.gravity);
+  let drift = select(vec2f(0.0, lift), lift * vec2f(P.downX, P.downY), P.tilted > 0.0);
   var v = V[VEL(i)];
   if (P.wobble > 0.0) { v += (drift - v) * max(min(1.0, P.dt / P.wobble), stirred); } else { v = drift; }
   V[VEL(i)] = v;
@@ -883,7 +889,7 @@ fn copyTemp(@builtin(global_invocation_id) id: vec3u) {
 `
 
 const TOUCH_MODES = { push: 0, pull: 1, spin: 2, heat: 3, cool: 4 }
-const PARAM_FLOATS = 72 // the Params struct, 72 fields, 288 bytes with its padding (a uniform's size is a multiple of 16)
+const PARAM_FLOATS = 76 // the Params struct, 76 fields, 304 bytes with its padding (a uniform's size is a multiple of 16)
 // The most a relaxation pass may move a particle, in radii, whatever Reach says. The Jacobi
 // solver resolves a packed cold pool only a few rows a pass, and moves of a whole radius let the
 // floor compress and burst (the GPU's Reach default has been 0.5 since that was measured, 979 to
@@ -1176,6 +1182,8 @@ export function createGpuSimulation ({ device, width: width0, height: height0, p
     pf[64] = params.layered > 0 ? params.layered : 0
     pf[65] = params.layerCenter ?? 0.5; pf[66] = params.layerCurve ?? 1; pf[67] = params.layerBands ?? 0; pf[68] = params.layerReverse ? 1 : 0
     pf[69] = params.densityMass > 0 ? params.densityMass : 0; pf[70] = params.densityHeat > 0 ? params.densityHeat : 0; pf[71] = params.densityCling > 0 ? params.densityCling : 0
+    const tilted = Number.isFinite(params.downX) && Number.isFinite(params.downY) && (params.downX !== 0 || params.downY !== 1)
+    pf[72] = tilted ? params.downX : 0; pf[73] = tilted ? params.downY : 1; pf[74] = tilted ? 1 : 0; pf[75] = 0
     impulse[0] = 0; impulse[1] = 0
     device.queue.writeBuffer(buffers.params, 0, paramData)
     // Each touch's own radius, heat and strength, the lamp's (pf[26], pf[27], pf[52], the very
@@ -1194,20 +1202,22 @@ export function createGpuSimulation ({ device, width: width0, height: height0, p
 
   let warned = false
   let reads = 0 // readbacks landed, for debugging
+  let lastMoved = [] // the slots the last carry moved a particle into (see carry)
+  let carried = 0 // carries made (see carry): a readback copied before the last one is of the old lamp and is dropped
   async function readBack (set) {
     set.busy = true
+    const gen = carried
     try {
       await Promise.all([set.pos.mapAsync(GPUMapMode.READ), set.temp.mapAsync(GPUMapMode.READ), set.press.mapAsync(GPUMapMode.READ), set.vel.mapAsync(GPUMapMode.READ)])
       const xy = new Float32Array(set.pos.getMappedRange())
       const t = new Float32Array(set.temp.getMappedRange())
       const pr = new Float32Array(set.press.getMappedRange())
       const v = new Float32Array(set.vel.getMappedRange())
-      const n = alive
+      const n = gen === carried ? alive : 0
       for (let i = 0; i < n; i++) { state.x[i] = xy[2 * i]; state.y[i] = xy[2 * i + 1]; state.vx[i] = v[2 * i]; state.vy[i] = v[2 * i + 1] }
-      state.temp.set(t.subarray(0, n))
-      state.p.set(pr.subarray(0, n))
+      if (n) { state.temp.set(t.subarray(0, n)); state.p.set(pr.subarray(0, n)) }
       set.pos.unmap(); set.temp.unmap(); set.press.unmap(); set.vel.unmap()
-      reads++
+      if (n) reads++
     } catch (err) {
       if (!warned && !lost) { warned = true; console.warn('gpu readback', err) } // a destroyed lamp's last readback is no news
     }
@@ -1306,7 +1316,88 @@ export function createGpuSimulation ({ device, width: width0, height: height0, p
       state.temp.fill(0); state.vx.fill(0); state.vy.fill(0)
     },
     // Move every particle by fn(x, y) (the lamp turning with the phone), from the last readback.
-    transform (fn) { const xs = new Float32Array(2 * capacity); for (let i = 0; i < alive; i++) { const [nx, ny] = fn(state.x[i], state.y[i]); state.x[i] = nx; state.y[i] = ny; xs[2 * i] = nx; xs[2 * i + 1] = ny } device.queue.writeBuffer(buffers.V, 0, xs); device.queue.writeBuffer(buffers.V, 4 * vec2Bytes, xs) },
+    transform (fn) { carried++; const xs = new Float32Array(2 * capacity); for (let i = 0; i < alive; i++) { const [nx, ny] = fn(state.x[i], state.y[i]); state.x[i] = nx; state.y[i] = ny; xs[2 * i] = nx; xs[2 * i + 1] = ny } device.queue.writeBuffer(buffers.V, 0, xs); device.queue.writeBuffer(buffers.V, 4 * vec2Bytes, xs) },
+    // Carry the lava to a new size or frame (simulation.js carry, carry.js), from the last readback: from and to are
+    // the lamp's bottle lists before and after (createGpuLamp has them from its shell). With refill the count is
+    // brought to the new target by copying lava beside random particles, or by dropping the last slots as fill does
+    // (the slots are the particles' identity here: Static colors and the streamers know them by index).
+    carry (w, h, { map, heat = 1, refill = false, from, to }) {
+      carried++
+      const reserveBefore = reserve
+      width = w; height = h
+      if (!floor.length) gridBottom = h
+      layoutGrid()
+      setBottles(to.ceiling, to.floor)
+      const out = [0, 0]
+      const turnsFrame = map.b !== 0 || map.d !== 0
+      for (let i = 0; i < alive; i++) {
+        carryPoint(state.x[i], state.y[i], from, to, map, out)
+        state.x[i] = out[0]; state.y[i] = out[1]
+        if (heat !== 1 && heat > 0) state.temp[i] *= heat
+        if (turnsFrame) { const vx = state.vx[i]; state.vx[i] = map.a * vx + map.b * state.vy[i]; state.vy[i] = map.d * vx + map.e * state.vy[i] }
+      }
+      // The count met at once, the pots and the open lamp each to their share (carry.js refill). Fewer: the last slot
+      // moved into each one taken away (dropping the last slots took the spawn's slab, the visible pool, and left the
+      // pots packed); a moved slot is a new particle to Static colors (moved, for the renderer).
+      let target = alive
+      if (refill) target = Math.min(capacity, Math.trunc(params.particleCount) + reserve)
+      const moved = []
+      const before = alive
+      if (target !== alive && alive > 0) {
+        const s = Math.sqrt((params.spawnArea || 400) / 0.866) * 0.3
+        alive = refillCount({
+          alive,
+          target,
+          isPot: i => state.y[i] > height,
+          potRatio: reserveBefore > 0 ? reserve / reserveBefore : 1,
+          remove: j => {
+            const last = alive - 1
+            alive--
+            if (j === last) return
+            state.x[j] = state.x[last]; state.y[j] = state.y[last]; state.temp[j] = state.temp[last]
+            state.vx[j] = state.vx[last]; state.vy[j] = state.vy[last]
+            places[j] = -1
+            moved.push(j)
+          },
+          copy: (i, j) => {
+            state.x[i] = Math.max(0, Math.min(width, state.x[j] + (Math.random() - 0.5) * s))
+            state.y[i] = state.y[j] + (Math.random() - 0.5) * s
+            state.temp[i] = state.temp[j]; state.vx[i] = state.vx[j]; state.vy[i] = state.vy[j]
+            places[i] = -1
+          }
+        })
+        target = alive
+        sendPlaces(0, Math.max(before, alive))
+      }
+      // Every particle's bottle from where it now is (the card keeps the live one, which a readback does not bring):
+      // past the floor, the nearest pot; above the ceiling, the nearest bottle; else none.
+      const n = Math.max(alive, target)
+      const homes = new Float32Array(n)
+      for (let i = 0; i < n; i++) {
+        const list = state.y[i] > height ? to.floor : state.y[i] < 0 ? to.ceiling : null
+        let home = -1
+        if (list && list.length) {
+          let k = 0
+          for (let q = 1; q < list.length; q++) if (Math.abs(state.x[i] - list[q].cx) < Math.abs(state.x[i] - list[k].cx)) k = q
+          home = list === to.floor ? to.ceiling.length + k : k
+        }
+        homes[i] = home
+        state.home[i] = home
+      }
+      lastMoved = moved
+      const xs = new Float32Array(2 * n)
+      const vs = new Float32Array(2 * n)
+      const ts = new Float32Array(n)
+      for (let i = 0; i < n; i++) { xs[2 * i] = state.x[i]; xs[2 * i + 1] = state.y[i]; vs[2 * i] = state.vx[i]; vs[2 * i + 1] = state.vy[i]; ts[i] = state.temp[i] }
+      device.queue.writeBuffer(buffers.V, 0, xs) // pos
+      device.queue.writeBuffer(buffers.V, 4 * vec2Bytes, xs) // px
+      device.queue.writeBuffer(buffers.V, 2 * vec2Bytes, vs) // vel
+      device.queue.writeBuffer(buffers.F, 0, ts) // temp
+      device.queue.writeBuffer(buffers.F, f32Bytes, ts) // tempOut
+      device.queue.writeBuffer(buffers.F, 5 * f32Bytes, homes) // home
+      alive = target
+    },
+    get moved () { return lastMoved },
     get width () { return width },
     get height () { return height },
     // Finished with the GPU work queued so far (for timing).
@@ -1397,6 +1488,16 @@ export function createGpuLamp ({ device, width, height, params, onLost }) {
       shell.setTouches(fingers)
     },
     resize (w, h) { shell.resize(w, h); gpu.resize(w, h) },
+    // The lamp carried to a new size or frame (simulation.js carry): the shell's world (eddies, pulses, bottles laid
+    // out again) and then the lava on the card, from the shell's bottles before and after.
+    carry (w, h, { map = null, heat = 1, refill = false } = {}) {
+      map = map || stretchMap(gpu.width, gpu.height, w, h)
+      const from = { width: gpu.width, height: gpu.height, floor: shell.floorBottles(), ceiling: shell.bottles() }
+      shell.carry(w, h, { map, heat: 1, refill: false })
+      const to = { width: w, height: h, floor: shell.floorBottles(), ceiling: shell.bottles() }
+      bottlesSeen = to.ceiling; potsSeen = to.floor
+      gpu.carry(w, h, { map, heat, refill, from, to })
+    },
     push: gpu.push,
     setTouches (list) { fingers = list || []; gpu.setTouches(fingers) },
     setPlaces: gpu.setPlaces,
@@ -1429,7 +1530,8 @@ export function createGpuLamp ({ device, width, height, params, onLost }) {
     get count () { return gpu.count },
     get width () { return gpu.width },
     get height () { return gpu.height },
-    get reads () { return gpu.debug().reads }, // readbacks landed: the page smooths between them (app.js)
+    get reads () { return gpu.debug().reads },
+    get moved () { return gpu.moved }, // the slots the last carry moved another particle into // readbacks landed: the page smooths between them (app.js)
     destroy: gpu.destroy,
     gpu: true
   }
