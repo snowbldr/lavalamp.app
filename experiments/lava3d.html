@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>3D lava pilot</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+      html, body { margin: 0; height: 100%; background: #0b0809; color: #ececec; font: 12px system-ui, sans-serif; overflow: hidden; }
+      canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; cursor: grab; }
+      #panel { position: fixed; top: 12px; right: 12px; width: 250px; padding: 10px 12px; background: rgba(28, 24, 26, 0.82); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+      #panel .row { display: grid; grid-template-columns: 78px 1fr 34px; align-items: center; gap: 6px; }
+      #panel .row select { grid-column: 2 / 4; background: #2a2a2d; color: #ececec; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 5px; padding: 2px 4px; font: inherit; }
+      #panel output { text-align: right; font-variant-numeric: tabular-nums; color: rgba(236, 236, 236, 0.7); }
+      #panel input[type=range] { width: 100%; }
+      #panel button { background: #2a2a2d; color: #ececec; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 5px; padding: 3px 8px; font: inherit; cursor: pointer; }
+      #panel button.on { background: #b8461a; border-color: #e0703a; }
+      #panel .modes { display: flex; gap: 4px; }
+      #panel .modes button { flex: 1; }
+      #readout { position: fixed; left: 12px; bottom: 12px; white-space: pre; font: 11px ui-monospace, monospace; color: rgba(236, 236, 236, 0.75); background: rgba(0, 0, 0, 0.35); padding: 6px 8px; border-radius: 6px; pointer-events: none; }
+      #help { position: fixed; left: 12px; top: 12px; color: rgba(236, 236, 236, 0.55); pointer-events: none; }
+      #status { position: fixed; left: 50%; top: 40%; transform: translate(-50%); font-size: 15px; }
+    </style>
+</head>
+<body>
+<canvas></canvas>
+<div id="help">drag: orbit, shift drag: push, option drag: heat, wheel: zoom</div>
+<div id="panel"></div>
+<div id="readout"></div>
+<div id="status">starting WebGPU</div>
+<script type="module">
+  import { start } from './lava3d/main.js'
+  start()
+</script>
+</body>
+</html>
