@@ -28,7 +28,7 @@ const defaults = {
   // showed as a sliver along the bottom
   pool: 0.2,
   round: false, // the pots revolved (round) instead of extruded
-  fit: false, // the tank as the view's truncated pyramid
+  fit: true, // the tank as the view's truncated pyramid (Robert: "fit to view is a smart optimization there. I like it.")
   peek: false, // orbit outside, for tuning
   spin: 0.5, // the cylinder's turn, revolutions a minute
   seed: 1,
