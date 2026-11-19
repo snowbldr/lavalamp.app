@@ -110,13 +110,27 @@ export function inside2 (b, x2, y2) {
   return d2 <= rr * rr
 }
 // A world point in the pot's frame; geo.floorAt and ceilAt are the lines at depth z.
+// Across and through the pot (u along its 2D form, v along its thickness): the world's x and z
+// turned by the pot's angle about the vertical through its mouth (ca, sa its cosine and sine; the
+// grid's and the random layout's are not turned).
+export function potUV (b, x, z) {
+  const dx = x - b.x; const dz = z - b.z
+  const c = b.ca ?? 1; const sn = b.sa ?? 0
+  return [dx * c + dz * sn, -dx * sn + dz * c]
+}
 export function potLocal (b, p, geo, round) {
   const y2 = b.row ? geo.floorAt(p[2]) - p[1] : geo.ceilAt(p[2]) - p[1]
-  const x2 = round ? Math.hypot(p[0] - b.x, p[2] - b.z) : p[0] - b.x
+  const x2 = round ? Math.hypot(p[0] - b.x, p[2] - b.z) : potUV(b, p[0], p[2])[0]
   return [x2, y2]
 }
+// half the box a pot takes in world x and z (its footprint turned)
+export function potExtent (b, round) {
+  if (round) return [b.reach, b.reach]
+  const c = Math.abs(b.ca ?? 1); const sn = Math.abs(b.sa ?? 0)
+  return [b.reach * c + b.halfT * sn, b.reach * sn + b.halfT * c]
+}
 export function inPot (b, p, geo, round) {
-  if (!round && Math.abs(p[2] - b.z) > b.halfT) return false
+  if (!round && Math.abs(potUV(b, p[0], p[2])[1]) > b.halfT) return false
   const [x2, y2] = potLocal(b, p, geo, round)
   return inside2(b, x2, y2)
 }
@@ -338,6 +352,212 @@ export function layoutGrid (geo, { seed = 1, round = false, cols: cols0 = 10, ro
   return finish(pots, geo, forms.shorter, round, { dropped, redraws, grid })
 }
 
+// The noise (Robert, of the grid: "the grid effect is really good, makes for great blobs. However,
+// the grid is too regular. we should make it look more like random noise isntead of a grid", and then
+// "the pots should be able to be very close, like touching at any point IS allowed").
+//
+// The pots are made nearly as the grid makes them: a form of the 2D lamp's at random, a thickness
+// drawn from a normal (NOISE_DRAWS.thick, of the default 10 by 3 grid's band), scaled to hold Pot lava
+// (every pot holds the same), its bulb capped at NOISE_DRAWS.wide of the grid's cell and made thicker
+// past that. The noise's are thinner and wider than the grid's (thickness 0.45 of the band against
+// 0.75, the cap 1.5 cells against 1): 30 of the grid's pots cover 69% of the floor in x and z, and
+// random placement jams near half that (17 of 30 found room with footprints alone, 26 with the 3D
+// test and the nestling below); thinner and wider they hold the same, take less floor, and 28 of 30
+// fit (10 seeds). Round pots are as deep as they are wide, up to the whole depth. Each is turned by a
+// random angle about the vertical through its mouth, up to Turn either way (extrude only: a round pot
+// is the same at every angle).
+//
+// Then they are placed over the whole floor's x by z, no rows and no bands, by best candidate
+// sampling (Mitchell's: the blue noise of a Poisson disk with the count fixed). Biggest first, each pot
+// draws Evenness places (and turns) where it fits and takes the one farthest from its nearest
+// neighbour: 1 is plain random (clumps, bare patches), many approach an even Poisson disk. A place fits
+// inside the floor (the whole footprint) and when the pot meets no pot already placed in 3D: if their
+// turned footprints in x and z cross, both are sampled a spacing apart and must share no cell a spacing
+// on a side, so a shallow bulb can sit over a deep one's shoulder beside its neck. Min gap (spacings,
+// default 0: Robert, "the pots should be able to be very close, like touching at any point IS
+// allowed") grows the footprints. After 20 draws every other draw nestles instead: slides out from a
+// placed pot along a random direction to where it just clears it, so pots touch and cluster and the
+// floor packs past where random throws jam. A pot with no place in 60 draws a candidate is left out.
+// The ceiling's bottles the same, on their own.
+//
+// The firing's groups measure real distance in units of the floor's area over its pots, square rooted
+// (about a pot's distance from its neighbour), times NOISE_UNIT, set so the default Spread (1.5) and
+// Cap give the grid's group sizes (pots.js layout probe, every pot unlit: 7.6 for both).
+export const NOISE_UNIT = 1.13
+export const NOISE_DRAWS = {
+  thick: [0.45, 0.2, 0.15, 1], // mean, deviation, least, most: of the grid's band (least also 3 spacings)
+  wide: 1.5, // the widest bulb, of the grid's cell
+  turn: 180 // the most a pot is turned about the vertical either way, degrees
+}
+export function layoutNoise (geo, { seed = 1, round = false, count = 30, candidates = 4, minGap = 0, capacity = 800, thick = NOISE_DRAWS.thick, wide = NOISE_DRAWS.wide, turn: maxTurnDeg = NOISE_DRAWS.turn } = {}) {
+  const maxTurn = maxTurnDeg * Math.PI / 180
+  const forms = formsOf(geo.w2, geo.h2, seed)
+  const r = rng(seed ^ 0x2545f491)
+  const cyl = geo.kind === 'cylinder'
+  const s = geo.spacing
+  const gap = minGap * s
+  const halfX = cyl ? geo.radius : geo.halfX
+  const zSpan = cyl ? 2 * geo.radius : geo.depth
+  // the default grid's cell (10 by 3 over the floor; the cylinder's a square of the same area)
+  const cell = cyl ? Math.sqrt(Math.PI * geo.radius ** 2 / 30) : null
+  const cx = cyl ? cell : 2 * halfX / 10
+  const cz = cyl ? cell : zSpan / 3
+  const band = round && !cyl ? zSpan - s : cz - s // a round pot is as deep as it is wide: the whole depth
+  const widest = Math.max(s, wide * (cx - s) / 2)
+  const area = cyl ? Math.PI * geo.radius ** 2 : 2 * halfX * zSpan
+  const measures = new Map()
+  const measureOf = f => { if (!measures.has(f)) measures.set(f, formMeasure(f)); return measures.get(f) }
+  // the footprint in x and z: a turned box (half sizes reach across, halfT through) or a disc
+  const corners = b => {
+    const c = b.ca; const sn = b.sa
+    return [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([i, j]) => [b.x + i * b.reach * c - j * b.halfT * sn, b.z + i * b.reach * sn + j * b.halfT * c])
+  }
+  const fits = b => {
+    if (cyl) {
+      if (round) return Math.hypot(b.x, b.z) + b.reach <= geo.radius - s
+      return corners(b).every(([x, z]) => Math.hypot(x, z) <= geo.radius - s)
+    }
+    const [xr, zr] = potExtent(b, round)
+    return Math.abs(b.x) + xr <= halfX && b.z - zr >= 0 && b.z + zr <= zSpan
+  }
+  // separating axes of two turned boxes, each grown by half the gap
+  const hits = (a, b) => {
+    if (round) return Math.hypot(a.x - b.x, a.z - b.z) < a.reach + b.reach + gap
+    const dx = b.x - a.x; const dz = b.z - a.z
+    if (Math.hypot(dx, dz) > Math.hypot(a.reach, a.halfT) + Math.hypot(b.reach, b.halfT) + gap) return false
+    const axes = [[a.ca, a.sa], [-a.sa, a.ca], [b.ca, b.sa], [-b.sa, b.ca]]
+    const proj = (o, ax) => Math.abs(o.reach * (o.ca * ax[0] + o.sa * ax[1])) + Math.abs(o.halfT * (-o.sa * ax[0] + o.ca * ax[1])) + gap / 2
+    for (const ax of axes) if (Math.abs(dx * ax[0] + dz * ax[1]) >= proj(a, ax) + proj(b, ax)) return false
+    return true
+  }
+  const radiusOf = b => round ? b.reach : (b.reach + b.halfT) / 2
+  // In 3D: footprints that cross can still miss (a shallow bulb over a deep one's shoulder, beside its
+  // neck). Each pot is sampled a spacing apart in its own frame (across, down, through), the samples
+  // turned and put in the world's cells a spacing on a side; two pots intersect when a cell holds both.
+  const h = s
+  const samplesOf = b => {
+    const out = []
+    const yA = Math.min(0, b.cy - b.reach, b.neckEnd); const yB = Math.max(0, b.cy + b.reach, b.neckEnd)
+    const vr = round ? b.reach : b.halfT
+    for (let y = yA + h / 2; y < yB; y += h) {
+      if (y * b.dir < 0) continue
+      for (let u = -b.reach + h / 2; u < b.reach; u += h) {
+        for (let v = -vr + h / 2; v < vr; v += h) {
+          if (round ? inside2(b, Math.hypot(u, v), y) : inside2(b, u, y)) out.push(u, y, v)
+        }
+      }
+    }
+    return new Float32Array(out)
+  }
+  // the row's cells: which pot (its place in the row, plus one) holds each
+  const lineAt = (row, z) => row ? (geo.floorAt ? geo.floorAt(z) : 0) : (geo.ceilAt ? geo.ceilAt(z) : 0)
+  let occ, ox, oy, oz, nx, ny, nz
+  const occupancy = (row, made) => {
+    const zLo = cyl ? -geo.radius : 0
+    const lines = [lineAt(row, zLo), lineAt(row, zLo + zSpan)]
+    const reachY = Math.max(...made.map(depthOf))
+    const yLo = row ? Math.min(...lines) - reachY : Math.min(...lines)
+    const yHi = row ? Math.max(...lines) : Math.max(...lines) + reachY
+    ox = -halfX - 2 * h; oy = yLo - 2 * h; oz = zLo - 2 * h
+    nx = Math.ceil((2 * halfX + 4 * h) / h); ny = Math.ceil((yHi - yLo + 4 * h) / h); nz = Math.ceil((zSpan + 4 * h) / h)
+    occ = new Int16Array(nx * ny * nz)
+  }
+  // each sample's cell, or -1 outside
+  const forCells = (b, fn) => {
+    const p = b.samples
+    for (let k = 0; k < p.length; k += 3) {
+      const x = b.x + p[k] * b.ca - p[k + 2] * b.sa
+      const z = b.z + p[k] * b.sa + p[k + 2] * b.ca
+      const y = lineAt(b.row, z) - p[k + 1]
+      const i = Math.floor((x - ox) / h); const j = Math.floor((y - oy) / h); const l = Math.floor((z - oz) / h)
+      if (i < 0 || j < 0 || l < 0 || i >= nx || j >= ny || l >= nz) continue
+      if (fn(i + nx * (j + ny * l))) return true
+    }
+    return false
+  }
+  // does b meet pot number only (or any pot, -1)?
+  const meets = (b, only = -1) => forCells(b, c => occ[c] && (only < 0 || occ[c] === only + 1))
+  const stamp = (b, n) => forCells(b, c => { occ[c] = n + 1; return false })
+  const placed = []
+  let dropped = 0
+  let redraws = 0
+  for (const [rowForms, kind] of [[forms.ceiling, 0], [forms.floor, 1]]) {
+    if (!rowForms.length) continue
+    const made = []
+    for (let k = 0; k < count; k++) {
+      const form = rowForms[Math.floor(r() * rowForms.length)]
+      const m = measureOf(form)
+      const [tm, td, tlo, thi] = thick
+      let T = Math.min(band, Math.max(3 * s, band * Math.max(tlo, Math.min(thi, tm + td * r.normal()))))
+      let scale
+      if (round) {
+        scale = Math.cbrt(capacity * s ** 3 / Math.max(1e-6, m.turned))
+        scale = Math.min(scale, Math.max(s, band / 2) / form.reach, widest / form.reach)
+        T = 2 * form.reach * scale
+      } else {
+        scale = Math.sqrt(capacity * s ** 3 / Math.max(1e-6, m.area * T))
+        if (form.reach * scale > widest) {
+          scale = widest / form.reach
+          T = Math.min(band, capacity * s ** 3 / (m.area * scale * scale))
+        }
+      }
+      const b = scaled(form, scale)
+      b.halfT = T / 2
+      b.row = kind
+      b.ca = 1; b.sa = 0
+      b.samples = samplesOf(b)
+      made.push(b)
+    }
+    made.sort((a, b) => b.reach * b.halfT - a.reach * a.halfT)
+    occupancy(kind, made)
+    const inRow = []
+    for (const b of made) {
+      let best = null
+      let bestScore = -Infinity
+      let found = 0
+      for (let tries = 0; tries < 60 * Math.max(1, candidates) && found < Math.max(1, candidates); tries++) {
+        if (!round) { const turn = maxTurn * (2 * r() - 1); b.ca = Math.cos(turn); b.sa = Math.sin(turn) }
+        if (tries >= 20 && tries % 2 && inRow.length) {
+          // nestle: slide out from a placed pot along a random direction to where it just clears it
+          const oi = Math.floor(r() * inRow.length)
+          const o = inRow[oi]
+          const a = 2 * Math.PI * r()
+          const dx = Math.cos(a); const dz = Math.sin(a)
+          let lo = 0
+          let hi = Math.hypot(o.reach, o.halfT) + Math.hypot(b.reach, b.halfT) + gap + 1
+          for (let k = 0; k < 14; k++) {
+            const t = (lo + hi) / 2
+            b.x = o.x + dx * t; b.z = o.z + dz * t
+            if (hits(o, b) && meets(b, oi)) lo = t; else hi = t
+          }
+          b.x = o.x + dx * hi; b.z = o.z + dz * hi
+        } else if (cyl) {
+          const a = 2 * Math.PI * r(); const rr = geo.radius * Math.sqrt(r())
+          b.x = rr * Math.cos(a); b.z = rr * Math.sin(a)
+        } else {
+          b.x = (2 * r() - 1) * halfX; b.z = r() * zSpan
+        }
+        if (!fits(b)) { redraws++; continue }
+        if (inRow.some(o => hits(o, b)) && meets(b)) { redraws++; continue }
+        found++
+        let score = Infinity
+        for (const o of inRow) score = Math.min(score, Math.hypot(o.x - b.x, o.z - b.z) - radiusOf(o) - radiusOf(b))
+        if (score > bestScore) { bestScore = score; best = [b.x, b.z, b.ca, b.sa] }
+      }
+      if (!best) { dropped++; continue }
+      ;[b.x, b.z, b.ca, b.sa] = best
+      b.capacity = potCapacity(b, round, s)
+      stamp(b, inRow.length)
+      inRow.push(b)
+    }
+    placed.push(...inRow)
+  }
+  if (placed.length > MAX_POTS) dropped += placed.length - MAX_POTS
+  const nFloor = placed.filter(b => b.row).length
+  const grid = { kind: 'noise', unit: NOISE_UNIT * Math.sqrt(area / Math.max(1, nFloor)), count, candidates, minGap, capacity }
+  return finish(placed.slice(0, MAX_POTS), geo, forms.shorter, round, { dropped, redraws, grid })
+}
+
 // The heaters (every floor pot, simulation.js layoutElements with ELEMENTS_ARE_CUPS: the numbers its
 // clock and its core are drawn from, the cup's width the bulb's over FLOOR_BULB) and the chillers
 // (every ceiling bottle, the same numbers, for the grid's drops), then the extents.
@@ -360,24 +580,24 @@ function finish (pots, geo, shorter, round, extra) {
   const lo = [Infinity, Infinity, Infinity]
   const hi = [-Infinity, -Infinity, -Infinity]
   for (const b of pots) {
-    const zr = round ? b.reach : b.halfT
+    const [xr, zr] = potExtent(b, round)
     const yLine = b.row ? geo.floorMin : geo.ceilMax
     const reachY = depthOf(b)
     const y0 = b.row ? yLine - reachY : yLine
     const y1 = b.row ? yLine : yLine + reachY
-    const ext = [[b.x - b.reach, b.x + b.reach], [y0, y1], [b.z - zr, b.z + zr]]
+    const ext = [[b.x - xr, b.x + xr], [y0, y1], [b.z - zr, b.z + zr]]
     for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], ext[i][0]); hi[i] = Math.max(hi[i], ext[i][1]) }
   }
   return { pots, nCeil, nFloor: pots.length - nCeil, elements, chillers, shorter, bounds: pots.length ? { lo, hi } : null, grid: null, ...extra }
 }
 
 // The table the shader reads, POT_FLOATS a pot: x, z, dir, w, rm, rs, yf, neckEnd, cy, R, reach,
-// halfT, row, then the bulb's radius at 120 angles and its outline.
+// halfT, row, the turn's cosine and sine, then the bulb's radius at 120 angles and its outline.
 export function potTable (pots) {
   const t = new Float32Array(MAX_POTS * POT_FLOATS)
   pots.forEach((b, n) => {
     const o = n * POT_FLOATS
-    t.set([b.x, b.z, b.dir, b.w, b.rm, b.rs, b.yf, b.neckEnd, b.cy, b.R, b.reach, b.halfT, b.row, 0, 0, 0], o)
+    t.set([b.x, b.z, b.dir, b.w, b.rm, b.rs, b.yf, b.neckEnd, b.cy, b.R, b.reach, b.halfT, b.row, b.ca ?? 1, b.sa ?? 0, 0], o)
     t.set(b.radii, o + 16)
     t.set(b.outline, o + 16 + OUTLINE)
   })
@@ -419,12 +639,18 @@ fn inside2(b: u32, p: vec2f) -> bool {
   let rr = bRadius(b, atan2(dy, p.x));
   return d2 <= rr * rr;
 }
+// across and through the pot: x and z turned by the pot's angle (cosine 13, sine 14)
+fn potUV(b: u32, p: vec3f) -> vec2f {
+  let d = vec2f(p.x - bf(b, 0u), p.z - bf(b, 1u));
+  let c = bf(b, 13u); let s = bf(b, 14u);
+  return vec2f(d.x * c + d.y * s, -d.x * s + d.y * c);
+}
 fn potLocal(b: u32, p: vec3f) -> vec2f {
   let y2 = select(ceilAt(p.z) - p.y, floorAt(p.z) - p.y, bf(b, 12u) > 0.5);
   if (P.round > 0.5) { return vec2f(length(vec2f(p.x - bf(b, 0u), p.z - bf(b, 1u))), y2); }
-  return vec2f(p.x - bf(b, 0u), y2);
+  return vec2f(potUV(b, p).x, y2);
 }
-fn potInZ(b: u32, p: vec3f) -> bool { return P.round > 0.5 || abs(p.z - bf(b, 1u)) <= bf(b, 11u); }
+fn potInZ(b: u32, p: vec3f) -> bool { return P.round > 0.5 || abs(potUV(b, p).y) <= bf(b, 11u); }
 fn inPot(b: u32, p: vec3f) -> bool { return potInZ(b, p) && inside2(b, potLocal(b, p)); }
 fn mouthHit(b: u32, p: vec3f) -> bool { return potInZ(b, p) && abs(potLocal(b, p).x) <= neckHalf(b, 0.0); }
 // back from the pot's frame: q2 the frame point, p the world point it came from (its side, for Round)
@@ -438,8 +664,10 @@ fn potWorld(b: u32, q2: vec2f, p: vec3f) -> vec3f {
     x = bf(b, 0u) + d.x * q2.x;
     z = bf(b, 1u) + d.y * q2.x;
   } else {
-    x = bf(b, 0u) + q2.x;
-    z = clamp(p.z, bf(b, 1u) - bf(b, 11u), bf(b, 1u) + bf(b, 11u));
+    let v = clamp(potUV(b, p).y, -bf(b, 11u), bf(b, 11u));
+    let c = bf(b, 13u); let s = bf(b, 14u);
+    x = bf(b, 0u) + q2.x * c - v * s;
+    z = bf(b, 1u) + q2.x * s + v * c;
   }
   let y = select(ceilAt(z) - q2.y, floorAt(z) - q2.y, bf(b, 12u) > 0.5);
   return vec3f(x, y, z);

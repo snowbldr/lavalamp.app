@@ -34,7 +34,7 @@
 //     mouths near a particle, so dozens of pots cost about what ten did.
 // Not carried: the eddies and drifters (the 2D lamp's Turbulence), the music, the lids.
 
-import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot } from './pots.js'
+import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot, potExtent } from './pots.js'
 import { SPACING } from './geometry.js'
 
 const WG = 64
@@ -224,10 +224,9 @@ fn nearMouths(p: vec3f, isFloor: bool) -> Near {
   let count = select(P.nCeil, P.nFloor, isFloor);
   for (var j = first; j < first + count; j++) {
     let reach = P.radius + neckHalf(j, 0.0);
-    let dx = abs(p.x - bf(j, 0u));
-    let dz = abs(p.z - bf(j, 1u));
-    let boxed = (dx < reach) && (dz < P.radius + bf(j, 11u));
-    let disc = length(vec2f(dx, dz)) < reach;
+    let uv = abs(potUV(j, p));
+    let boxed = (uv.x < reach) && (uv.y < P.radius + bf(j, 11u));
+    let disc = length(vec2f(p.x - bf(j, 0u), p.z - bf(j, 1u))) < reach;
     let near = select(boxed, disc, P.round > 0.5);
     if (near && out.n < NEAR_POTS) { out.k[out.n] = j; out.n++; }
   }
@@ -314,8 +313,9 @@ fn heaterPower(x: f32, z: f32) -> f32 {
   for (var e = 0u; e < P.elements; e++) {
     let el = W.el[e];
     if (el.glow <= 0.0 || el.pot < nc) { continue; }
-    let dx = (x - el.x) / el.half;
-    let dz = (z - el.z) / el.halfZ;
+    let uv = potUV(u32(el.pot), vec3f(x, 0.0, z));
+    let dx = uv.x / el.half;
+    let dz = uv.y / el.halfZ;
     power += P.floorGlow * el.glow * exp(-dx * dx - dz * dz);
   }
   return min(power, 3.0);
@@ -374,8 +374,10 @@ fn driftOne(i: u32) -> vec4f {
       }
       continue;
     }
-    let dx = (p.x - el.x) * el.radius / el.half;
-    let dz = (p.z - el.z) * el.radius / el.halfZ;
+    // across and through its pot (turned with it; the core's half and halfZ are the pot's own axes)
+    let uv = potUV(u32(el.pot), p);
+    let dx = uv.x * el.radius / el.half;
+    let dz = uv.y * el.radius / el.halfZ;
     let dy = select(fromFloor, ceilAt(p.z) - p.y, chill);
     let d2 = (dx * dx + dz * dz + dy * dy) / (el.radius * el.radius);
     if (d2 < 4.0) {
@@ -788,11 +790,11 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const local = { floorAt: geo.floorAt, ceilAt: geo.ceilAt }
   layout.pots.forEach((b, k) => {
     if (!b.row) return
-    const zr = round ? b.reach : b.halfT
+    const [xr, zr] = potExtent(b, round)
     const reachY = Math.max(b.cy + b.reach, b.neckEnd)
     for (let y = geo.floorMin - reachY; y < geo.floorAt(b.z); y += spacing) {
       for (let z = b.z - zr + 0.5 * spacing; z < b.z + zr; z += spacing) {
-        for (let x = b.x - b.reach + 0.5 * spacing; x < b.x + b.reach; x += spacing) {
+        for (let x = b.x - xr + 0.5 * spacing; x < b.x + xr; x += spacing) {
           const p = [x + jit(), y + jit(), z + jit()]
           if (p[1] > geo.floorAt(p[2]) - 0.3 * spacing) continue
           if (!inPot(b, p, local, round)) continue
@@ -858,7 +860,8 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   //   groups (the grid's; Robert: "then we also need the firing strategy to pick one plus some
   //     neighbors on a normal distribution to trigger lava blobs to fire"): an event picks one unlit
   //     pot at random, every other unlit pot joins it with a chance exp(-d^2 / (2 Spread^2)), d its
-  //     distance from the first in grid cells (x in cells across, z in rows), the nearest Cap of them
+  //     distance from the first in grid cells (x in cells across, z in rows; the noise: real distance
+//     in its unit, pots.js layoutNoise), the nearest Cap of them
   //     kept, and all light together at one heat and for one life, so their lava rises as one blob from
   //     wherever the first pot was. Events come every Period / Groups seconds (Period the 2D lamp's
   //     Heat, 15 s), each wait 0.5 to 1.5 of that as the 2D clocks draw theirs; a life is the 2D
@@ -912,9 +915,10 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     if (!free.length) return []
     const first = free[Math.floor(rnd() * free.length)]
     const sd = Math.max(1e-3, o.spread)
-    // the grid's cells; the random layout has none, so a cell is taken as 150 units (about a pot)
-    const cx = grid ? grid.cx : 150
-    const cz = grid ? grid.cz : 150
+    // the grid's cells; the noise's real distance in its unit (pots.js layoutNoise); the random
+    // layout has none, so a cell is taken as 150 units (about a pot)
+    const cx = grid ? grid.unit || grid.cx : 150
+    const cz = grid ? grid.unit || grid.cz : 150
     const out = [{ el: first, d: 0 }]
     for (const el of free) {
       if (el === first) continue

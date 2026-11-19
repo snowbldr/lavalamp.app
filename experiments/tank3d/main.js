@@ -13,7 +13,7 @@ import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS, FIRE_DEFAULTS } from './
 import { createRenderer, RENDER_PHASES } from './render.js'
 import { themes, readThemeLink } from './themes.js'
 import { buildGeometry, inView, SPACING } from './geometry.js'
-import { layoutPots, layoutGrid } from './pots.js'
+import { layoutPots, layoutGrid, layoutNoise, NOISE_DRAWS } from './pots.js'
 
 const PHASES = [...SIM_PHASES, ...RENDER_PHASES]
 const FRAME = 1 / 60
@@ -28,9 +28,16 @@ const defaults = {
   // showed as a sliver along the bottom
   pool: 0.2,
   round: false, // the pots revolved (round) instead of extruded
-  // The pots and bottles (pots.js layoutGrid): an irregular grid over the floor's x by z, cols across
-  // and rows in depth, each pot and bottle holding potLava particles; or the random layout before it.
-  layout: 'grid',
+  // The pots and bottles: noise (pots.js layoutNoise; Robert: "the grid is too regular. we should make
+  // it look more like random noise isntead of a grid"), count of them over the floor's x by z as blue
+  // noise, evenness candidates each, minGap spacings apart (0: "touching at any point IS allowed"),
+  // turned up to turn degrees; or the grid (pots.js layoutGrid, cols across and rows in depth); or the
+  // random layout before both. Each pot and bottle holds potLava particles.
+  layout: 'noise',
+  count: 30,
+  evenness: 6,
+  minGap: 0,
+  turn: NOISE_DRAWS.turn,
   cols: 10,
   rows: 3,
   jitter: 0.8,
@@ -41,7 +48,7 @@ const defaults = {
   duration: FIRE_DEFAULTS.elementLife, // the 2D lamp's Burn, seconds (a life is a third of it to it)
   groups: FIRE_DEFAULTS.groups, // floor groups a period
   drops: FIRE_DEFAULTS.drops, // ceiling groups a period
-  spread: FIRE_DEFAULTS.spread, // a group's normal, sd in grid cells
+  spread: FIRE_DEFAULTS.spread, // a group's normal, sd in grid cells (noise: pots.js NOISE_UNIT)
   cap: FIRE_DEFAULTS.cap, // the most pots in a group
   chill: FIRE_DEFAULTS.chill, // a chilled bottle's cooling, of a lit pot's heat
   pulses: FIRE_DEFAULTS.elementRate, // the clocks' lightings a period
@@ -119,10 +126,12 @@ export async function start () {
   function rebuild () {
     if (sim) sim.destroy()
     geo = buildGeometry(opts, aspect())
-    const potGeo = { ...geo.potGeo, floorMin: geo.floorMin, ceilMax: geo.ceilMax }
+    const potGeo = { ...geo.potGeo, floorMin: geo.floorMin, ceilMax: geo.ceilMax, floorAt: geo.floorAt, ceilAt: geo.ceilAt }
     const layout = opts.layout === 'random'
       ? layoutPots(potGeo, { seed: opts.seed, round: opts.round })
-      : layoutGrid(potGeo, { seed: opts.seed, round: opts.round, cols: opts.cols, rows: opts.rows, jitter: opts.jitter, capacity: opts.potLava })
+      : opts.layout === 'grid'
+        ? layoutGrid(potGeo, { seed: opts.seed, round: opts.round, cols: opts.cols, rows: opts.rows, jitter: opts.jitter, capacity: opts.potLava })
+        : layoutNoise(potGeo, { seed: opts.seed, round: opts.round, count: opts.count, candidates: opts.evenness, minGap: opts.minGap, turn: opts.turn, capacity: opts.potLava })
     sim = createSim(device, { geo, layout, pool: opts.pool, round: opts.round, seed: opts.seed })
     attachField()
     due = 0
@@ -296,7 +305,11 @@ export async function start () {
   boxRow.append(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded'), toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view'), toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the pots'), toggle('Pause', 'paused'), reroll, reset)
   panel.append(boxRow)
   heading('Pots')
-  select('Layout', 'layout', [['grid', 'Grid'], ['random', 'Random (before)']], () => { rebuild(); showMode() })
+  select('Layout', 'layout', [['noise', 'Noise'], ['grid', 'Grid'], ['random', 'Random (first)']], () => { rebuild(); showMode() })
+  slider('Pots', 'count', 1, 80, 1, rebuild, 'Pots over the floor (and bottles over the ceiling); fewer are placed when they no longer fit')
+  slider('Evenness', 'evenness', 1, 30, 1, rebuild, 'Places tried for each pot, the one farthest from its neighbours kept: 1 plain random (clumps and holes), more evener')
+  slider('Min gap', 'minGap', 0, 6, 0.25, rebuild, 'The least room between two pots, in particle spacings (0: they may touch)')
+  slider('Turn', 'turn', 0, 180, 5, rebuild, 'The most a pot is turned about the vertical either way, degrees')
   slider('Grid x', 'cols', 1, 24, 1, rebuild, 'Pots across the floor (and bottles across the ceiling)')
   slider('Grid z', 'rows', 1, 6, 1, rebuild, 'Rows of pots in depth; a pot stays in its row, so rows overlap on screen but never touch')
   slider('Jitter', 'jitter', 0, 1, 0.05, rebuild, 'How far a pot moves in the room its cell leaves it (0 the middle)')
@@ -307,7 +320,7 @@ export async function start () {
   slider('Duration', 'duration', 1, 40, 1, null, 'The 2D lamp\'s Burn: a firing lasts a third of it to it')
   slider('Groups', 'groups', 0, 12, 0.25, null, 'Floor groups fired a period')
   slider('Drops', 'drops', 0, 12, 0.25, null, 'Ceiling groups chilled a period')
-  slider('Spread', 'spread', 0, 4, 0.05, null, 'A group\'s reach: the normal\'s deviation in grid cells')
+  slider('Spread', 'spread', 0, 4, 0.05, null, 'A group\'s reach: the normal\'s deviation in grid cells (Noise: in about a pot\'s distance from its neighbour)')
   slider('Cap', 'cap', 1, 30, 1, null, 'The most pots in a group')
   slider('Chill', 'chill', 0, 4, 0.05, null, 'A chilled bottle\'s cooling, of a lit pot\'s heat')
   slider('Pulses', 'pulses', 0, 16, 0.25, null, 'Clocks: lightings a period, shared by the pots')
@@ -333,7 +346,9 @@ export async function start () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
-    for (const k of ['cols', 'rows', 'jitter', 'potLava']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
+    for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
+    for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
+    controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
     for (const k of ['groups', 'drops', 'spread', 'cap', 'chill']) controls[k].row.style.display = opts.firing === 'groups' ? '' : 'none'
     controls.pulses.row.style.display = opts.firing === 'clocks' ? '' : 'none'
     help.textContent = (opts.peek ? 'Peek: drag orbits, wheel zooms, shift drag cuts, right drag heats' : 'Drag: push the lava, right drag: heat') + ', H hides the panel'
@@ -343,7 +358,7 @@ export async function start () {
     const caps = row => sim.layout.pots.filter(b => b.row === row && b.capacity).map(b => b.capacity)
     const range = a => a.length ? `, holding ${Math.round(Math.min(...a))} to ${Math.round(Math.max(...a))}` : ''
     const g = sim.layout.grid
-    countRow.textContent = `${sim.n.toLocaleString()} particles, ${sim.potParticles.toLocaleString()} in ${sim.layout.nFloor} floor pots${range(caps(1))}, ${sim.layout.nCeil} ceiling bottles${range(caps(0))}${g ? `, grid ${g.cols} by ${g.rows}` : ''}${sim.layout.dropped ? `, ${sim.layout.dropped} left out (no room)` : ''}`
+    countRow.textContent = `${sim.n.toLocaleString()} particles, ${sim.potParticles.toLocaleString()} in ${sim.layout.nFloor} floor pots${range(caps(1))}, ${sim.layout.nCeil} ceiling bottles${range(caps(0))}${g ? (g.kind === 'noise' ? `, noise of ${g.count}` : `, grid ${g.cols} by ${g.rows}`) : ''}${sim.layout.dropped ? `, ${sim.layout.dropped} left out (no room)` : ''}`
   }
 
   function resize () {
