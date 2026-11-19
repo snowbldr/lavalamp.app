@@ -197,9 +197,15 @@ export async function start () {
   const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l) }
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
   // Swim's bounds (Robert: "we should be in a bounding box maybe twice the size so we can fly out and
-  // look at the whole thing"): twice the container on each axis, centred on it, the same for every
-  // shape. holdInBox clamps an eye into it and stops the swimmer on the axes it hit.
-  const swimBox = () => ({ lo: [-sim.width, -sim.height / 2, -sim.depth], hi: [sim.width, sim.height * 1.5, sim.depth] })
+  // look at the whole thing"), first twice the container on each axis, now the cube below.
+  // holdInBox clamps an eye into it and stops the swimmer on the axes it hit.
+  // A cube for every shape (Robert: "it should always be a square regardless of the lamp shape, and it
+  // should actually be bigger also, like big enough that we can zoom far enough away that the lamp only
+  // fills ~1/2 the height of the screen"): centred on the container, its half side the container's
+  // largest span over the tangent of half the swim FOV, plus half that span, so from the box's face the
+  // container takes about half the screen's height.
+  const swimHalf = () => { const m = Math.max(sim.width, sim.height, sim.depth); return m / Math.tan(opts.fov * Math.PI / 360) + m / 2 }
+  const swimBox = () => { const h = swimHalf(); const cy = sim.height / 2; return { lo: [-h, cy - h, -h], hi: [h, cy + h, h] } }
   function holdInBox (eye) {
     const { lo, hi } = swimBox()
     for (let i = 0; i < 3; i++) {
@@ -220,7 +226,7 @@ export async function start () {
       player.moved = [0, 0, 0]
       const mid = [0, sim.height / 2, 0]
       const e = offsetDir()
-      const half = [sim.width, sim.height, sim.depth]
+      const half = [swimHalf(), swimHalf(), swimHalf()]
       const out = Math.min(...[0, 1, 2].map(i => Math.abs(e[i]) > 1e-6 ? half[i] / Math.abs(e[i]) : Infinity)) * 0.9
       cam.dist = 0.05 * perMetre()
       cam.target = add(add(mid, e, out), e, -cam.dist)
@@ -334,8 +340,8 @@ export async function start () {
     let eye = add(eye0, player.vel, dt * m)
     // Through the container's walls, floor and ceiling (Robert: "we should not be limited by the
     // walls and floors and ceiling. instead we should be in a bounding box maybe twice the size so we
-    // can fly out and look at the whole thing"): held only in a box twice the container's size on
-    // each axis, centred on it. Outside the container the body touches no lava.
+    // can fly out and look at the whole thing"): held only in the swim cube (swimBox). Outside the
+    // container the body touches no lava.
     holdInBox(eye)
     const d = sub(eye, eye0)
     cam.target = add(cam.target, d)
