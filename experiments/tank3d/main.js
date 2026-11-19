@@ -70,6 +70,7 @@ const defaults = {
   blob: 1.7,
   iso: 0.5,
   detail: 1.5,
+  smooth: 1, // the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
   spec: 0.18,
   rim: 0.25,
   diffuse: 0.4,
@@ -330,6 +331,7 @@ export async function start () {
   slider('Depth shade', 'depthShade', 0, 0.6, 0.01)
   slider('Diffuse', 'diffuse', 0, 1, 0.01)
   select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], attachField)
+  select('Smooth', 'smooth', [[0, 'off'], [1, 'cubic']])
   heading('Lava')
   slider('Heat', 'heat', 0, 4, 0.05)
   slider('Cooling', 'cooling', 0, 3, 0.05)
@@ -378,7 +380,7 @@ export async function start () {
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
-  const viewOpts = () => ({ iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade })
+  const viewOpts = () => ({ iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
   let last = performance.now()
   let frame = 0
   let running = true

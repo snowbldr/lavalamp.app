@@ -114,7 +114,7 @@ struct U {
   bg: vec4f,      // background, w: the peek walls' amount
   look: vec4f,    // specular, rim, diffuse, edge width
   mode: vec4f,    // kind (0 tank, 1 cylinder), peek, depth shade, cylinder radius
-  cyl: vec4f,     // cylinder height, depth span, 0, 0
+  cyl: vec4f,     // cylinder height, depth span, smooth, 0
   fbox0: vec4f, fbox1: vec4f, // the field's box, for Peek
   pl: array<vec4f, 6>,
 }
@@ -260,13 +260,65 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
 }
 fn toLinear(c: vec3f) -> vec3f { return pow(max(c, vec3f(0.0)), vec3f(2.2)); }
 fn toDisplay(c: vec3f) -> vec3f { return pow(clamp(c, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)); }
-fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
-  let g = toGrid(p);
+// The normal. Robert: "is there anythign we can do to get rid of the texture on the surface making it
+// look sorta blocky?" Fine stripes in the highlights, and they were the voxels: the field is
+// trilinear, so its slope bends at every voxel face, and central differences (1.5 voxels apart) kept
+// the bends; the specular power of 60 drew each one as a line. Measured on a highlight: the stripes'
+// period was 19, 13 and 11 px at Detail coarse, medium and fine (the voxel's 1.5 : 1 : 0.75) and 13 px
+// at Blob size 1.4, 1.7 and 2.2 alike, so not the particles. Differences 3 voxels apart as well
+// ("wide") kept them (autocorrelation 0.25 against 0.35); the gradient of the cubic B-spline through
+// the same voxels is smooth across the faces and took them out (0.07, high pass 2.4 to 0.6). Smooth
+// off is the central differences, as before; the march, and so the silhouettes, are the same.
+fn central(g: vec3f) -> vec3f {
   let e = 1.5;
-  let grad = vec3f(
+  return vec3f(
     dens(g + vec3f(e, 0.0, 0.0)) - dens(g - vec3f(e, 0.0, 0.0)),
     dens(g + vec3f(0.0, e, 0.0)) - dens(g - vec3f(0.0, e, 0.0)),
     dens(g + vec3f(0.0, 0.0, e)) - dens(g - vec3f(0.0, 0.0, e)));
+}
+// The cubic B-spline over the voxels along one axis as two trilinear taps (Sigg and Hadwiger, GPU
+// Gems 2, 20): the taps' weights in xy, their places in zw. bsD is its derivative's, the same way.
+fn bsW(x: f32) -> vec4f {
+  let c = x - 0.5;
+  let i = floor(c);
+  let f = c - i;
+  let f2 = f * f;
+  let f3 = f2 * f;
+  let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+  let w1 = (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0;
+  let w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0;
+  let w3 = f3 / 6.0;
+  return vec4f(w0 + w1, w2 + w3, i - 0.5 + w1 / (w0 + w1), i + 1.5 + w3 / (w2 + w3));
+}
+fn bsD(x: f32) -> vec4f {
+  let c = x - 0.5;
+  let i = floor(c);
+  let f = c - i;
+  let d0 = -0.5 * (1.0 - f) * (1.0 - f);
+  let d1 = 1.5 * f * f - 2.0 * f;
+  let d2 = -1.5 * f * f + f + 0.5;
+  let d3 = 0.5 * f * f;
+  return vec4f(d0 + d1, d2 + d3, i - 0.5 + d1 / (d0 + d1), i + 1.5 + d3 / (d2 + d3));
+}
+fn cubicGrad(g: vec3f) -> vec3f {
+  let wx = bsW(g.x); let wy = bsW(g.y); let wz = bsW(g.z);
+  let dx = bsD(g.x); let dy = bsD(g.y); let dz = bsD(g.z);
+  var r = vec3f(0.0);
+  for (var c = 0; c < 2; c++) {
+    for (var b = 0; b < 2; b++) {
+      for (var a = 0; a < 2; a++) {
+        r.x += dx[a] * wy[b] * wz[c] * dens(vec3f(dx[2 + a], wy[2 + b], wz[2 + c]));
+        r.y += wx[a] * dy[b] * wz[c] * dens(vec3f(wx[2 + a], dy[2 + b], wz[2 + c]));
+        r.z += wx[a] * wy[b] * dz[c] * dens(vec3f(wx[2 + a], wy[2 + b], dz[2 + c]));
+      }
+    }
+  }
+  return r;
+}
+fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
+  let g = toGrid(p);
+  var grad: vec3f;
+  if (u.cyl.z > 0.5) { grad = cubicGrad(g); } else { grad = central(g); }
   var n = -normalize(grad + vec3f(0.0, 1e-7, 0.0));
   let onGlass = dot(wallN, wallN) > 0.5;
   if (onGlass) { n = normalize(wallN * 2.0 + n * 0.35); }
@@ -402,7 +454,7 @@ export function createRenderer (device, format) {
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
       o.spec, o.rim, o.diffuse, o.edge,
       geo.kindId, o.peek ? 1 : 0, o.depthShade, geo.radius || 0,
-      geo.kind === 'cylinder' ? geo.height : geo.ceilMax - geo.floorMin, geo.depthSpan, 0, 0,
+      geo.kind === 'cylinder' ? geo.height : geo.ceilMax - geo.floorMin, geo.depthSpan, o.smooth || 0, 0,
       ...s.origin, 0, ...s.origin.map((v, i) => v + [s.rx, s.ry, s.rz][i] * s.vox), 0])
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
     device.queue.writeBuffer(viewBuf, 0, uf)
