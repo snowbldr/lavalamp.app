@@ -289,14 +289,31 @@ export async function start () {
       cam.dist = newDist
     } else cam.dist = Math.min(maxDist, want)
   }
+  // Held keys by physical key, not by the character typed (Robert: "sometimes, when exiting the locked
+  // cursor, the direction gets stuck held down"): a key's character can differ between its press and
+  // its release (shift, option), which left the press in the set; a Mac sends no release for keys let
+  // go while command is down; and a release can be lost while the page lets go of the pointer. So keys
+  // are named from e.code, and everything held is dropped on command's release, on leaving pointer
+  // lock, when the page is hidden and when the window loses focus.
+  const keyName = e => {
+    const c = e.code || ''
+    if (c.startsWith('Key')) return c.slice(3).toLowerCase()
+    if (c === 'Space') return ' '
+    if (c.startsWith('Shift')) return 'shift'
+    if (c.startsWith('Arrow')) return 'arrow' + c.slice(5).toLowerCase()
+    return (e.key || '').toLowerCase()
+  }
   const keys = new Set()
   addEventListener('keydown', e => {
     if (e.target.closest && e.target.closest('#panel')) return
-    keys.add(e.key.toLowerCase())
-    if (e.key === ' ' && opts.camMode === 'swim') e.preventDefault()
+    if (e.metaKey) return
+    keys.add(keyName(e))
+    if (e.code === 'Space' && opts.camMode === 'swim') e.preventDefault()
   })
-  addEventListener('keyup', e => keys.delete(e.key.toLowerCase()))
+  addEventListener('keyup', e => { if (e.key === 'Meta') keys.clear(); else keys.delete(keyName(e)) })
   addEventListener('blur', () => keys.clear())
+  document.addEventListener('visibilitychange', () => keys.clear())
+  document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement) keys.clear() })
   // The player, swimming. Walking first (Minecraft's walk, gravity, a 1.25 m jump, F to fly);
   // Robert: "I want walk mode still, but Irealized the issue is that I don't want to be stuck ot he
   // ground. should be more like swimming in the ocean in minecraft without any bouyuancy for me".
