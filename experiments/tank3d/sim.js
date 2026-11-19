@@ -28,14 +28,19 @@
 //     shorter), bigger pots burning longer by their area.
 //   - Lava under the floor's line cools at heat.js RESERVE_COOLING (0.3); heat between two pots goes
 //     through glass (GLASS_CONDUCTION 0.3).
+//   - The grid (pots.js layoutGrid) fires in groups instead (see the firing in createSim): a pot and
+//     its neighbours on a normal lit together, and the ceiling's bottles chilled the same way. Only
+//     the lit heaters and chillers go to the GPU, and the floor's and ceiling's glass test only the
+//     mouths near a particle, so dozens of pots cost about what ten did.
 // Not carried: the eddies and drifters (the 2D lamp's Turbulence), the music, the lids.
 
 import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot } from './pots.js'
 import { SPACING } from './geometry.js'
 
 const WG = 64
-const MAX_ELEMENTS = 32
+const MAX_ELEMENTS = 160 // lit at once: the floor's heaters and the ceiling's chillers (only the lit ones are sent)
 const MAX_TOUCHES = 4
+const COUNTERS = 12
 
 const SHADER = /* wgsl */`
 struct Params {
@@ -88,6 +93,13 @@ fn CELLOF(i: u32) -> u32 { return i; }
 fn SORTED(i: u32) -> u32 { return P.capacity + i; }
 fn CELLSTART(c: u32) -> u32 { return 2u * P.capacity + c; }
 fn MEAN() -> u32 { return P.cells; }
+// Counters for measuring (read back by readCounters): heat put in by the lit pots, by the floor's
+// contact, taken out by the chilled bottles and by plain cooling (temperature times 4, summed), and
+// particles leaving and entering the ceiling's bottles and the floor's pots (counted at every
+// crossing of a mouth, so lava sitting in a mouth counts over and over), and lava crossing two levels in
+// the open tank: 0.15 of the height under the ceiling down (8) and up (9), 0.3 over the floor up (10)
+// and down (11), the flow out of the bottles and out of the pool.
+fn CNT(k: u32) -> u32 { return P.cells + 1u + k; }
 
 fn hash(a: u32, b: u32, c: u32) -> f32 {
   var h = a * 747796405u + b * 2891336453u + c * 374761393u + 277803737u;
@@ -152,6 +164,17 @@ fn containSides(pIn: vec3f) -> vec3f {
   return p;
 }
 fn contain(i: u32, pIn: vec3f) -> vec3f {
+  let before = F[HOME(i)];
+  let p = containIn(i, pIn);
+  let after = F[HOME(i)];
+  if (before != after) {
+    let nc = f32(P.nCeil);
+    if (before >= 0.0) { atomicAdd(&A[CNT(select(6u, 4u, before < nc))], 1u); }
+    if (after >= 0.0) { atomicAdd(&A[CNT(select(7u, 5u, after < nc))], 1u); }
+  }
+  return p;
+}
+fn containIn(i: u32, pIn: vec3f) -> vec3f {
   var p = pIn;
   if (p.y < floorAt(p.z)) {
     if (P.nFloor > 0u) { p = containRow(i, p, P.nCeil, P.nFloor, true); }
@@ -190,10 +213,28 @@ fn glassPoint(acc: ptr<function, GS>, p: vec3f, g: vec3f, pi: f32, ni: f32, dt2:
   let pair = (pi * gg * P.wallPull + ni * gg * gg * P.wallNear) * dt2;
   (*acc).s += dv / r * pair;
 }
-fn inMouth(g: vec3f, isFloor: bool) -> bool {
+// The pots whose mouths a particle's glass points can fall in (the grid has dozens a row; a point
+// tests only these): mouths within the radius of p.
+const NEAR_POTS = 12u;
+struct Near { k: array<u32, NEAR_POTS>, n: u32 }
+fn nearMouths(p: vec3f, isFloor: bool) -> Near {
+  var out: Near;
+  out.n = 0u;
   let first = select(0u, P.nCeil, isFloor);
   let count = select(P.nCeil, P.nFloor, isFloor);
-  for (var j = first; j < first + count; j++) { if (mouthHit(j, g)) { return true; } }
+  for (var j = first; j < first + count; j++) {
+    let reach = P.radius + neckHalf(j, 0.0);
+    let dx = abs(p.x - bf(j, 0u));
+    let dz = abs(p.z - bf(j, 1u));
+    let boxed = (dx < reach) && (dz < P.radius + bf(j, 11u));
+    let disc = length(vec2f(dx, dz)) < reach;
+    let near = select(boxed, disc, P.round > 0.5);
+    if (near && out.n < NEAR_POTS) { out.k[out.n] = j; out.n++; }
+  }
+  return out;
+}
+fn inMouth(g: vec3f, near: ptr<function, Near>) -> bool {
+  for (var m = 0u; m < (*near).n; m++) { if (mouthHit((*near).k[m], g)) { return true; } }
   return false;
 }
 fn glass(p: vec3f, pi: f32, ni: f32) -> GS {
@@ -219,13 +260,16 @@ fn glass(p: vec3f, pi: f32, ni: f32) -> GS {
     let j0 = i32(floor((b0 - span) / s));
     let j1 = i32(ceil((b0 + span) / s));
     let holes = k == 2u || k == 3u;
+    var near: Near;
+    near.n = 0u;
+    if (holes) { near = nearMouths(p, k == 2u); }
     for (var j = j0; j <= j1; j++) {
       let off = select(0.0, 0.5 * s, (j & 1) != 0);
       let i0 = i32(floor((a0 - span - off) / s));
       let i1 = i32(ceil((a0 + span - off) / s));
       for (var ii = i0; ii <= i1; ii++) {
         let g = base + t1 * (f32(ii) * s + off) + t2 * (f32(j) * s);
-        if (holes && length(g - p) < R && inMouth(g, k == 2u)) { continue; }
+        if (near.n > 0u && length(g - p) < R && inMouth(g, &near)) { continue; }
         glassPoint(&acc, p, g, pi, ni, dt2);
       }
     }
@@ -266,9 +310,10 @@ fn heaterPower(x: f32, z: f32) -> f32 {
     return clamp((P.progress * 1.2 - r) / 0.2, 0.6, 1.0);
   }
   var power = P.floorHeat;
+  let nc = f32(P.nCeil);
   for (var e = 0u; e < P.elements; e++) {
     let el = W.el[e];
-    if (el.glow <= 0.0) { continue; }
+    if (el.glow <= 0.0 || el.pot < nc) { continue; }
     let dx = (x - el.x) / el.half;
     let dz = (z - el.z) / el.halfZ;
     power += P.floorGlow * el.glow * exp(-dx * dx - dz * dz);
@@ -276,11 +321,20 @@ fn heaterPower(x: f32, z: f32) -> f32 {
   return min(power, 3.0);
 }
 
+// The heat a step moved, per workgroup, then one add a workgroup (see CNT).
+var<workgroup> wsum: array<atomic<u32>, 4>;
 @compute @workgroup_size(${WG})
-fn drift(@builtin(global_invocation_id) id: vec3u) {
+fn drift(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
   let i = id.x;
   if (i == 0u) { atomicStore(&A[MEAN()], 0u); }
-  if (i >= P.n) { return; }
+  var moved = vec4f(0.0);
+  if (i < P.n) { moved = driftOne(i); }
+  for (var k = 0u; k < 4u; k++) { let q = u32(moved[k] * 4.0 + 0.5); if (q > 0u) { atomicAdd(&wsum[k], q); } }
+  workgroupBarrier();
+  if (lid < 4u) { let q = atomicLoad(&wsum[lid]); if (q > 0u) { atomicAdd(&A[CNT(lid)], q); } }
+}
+fn driftOne(i: u32) -> vec4f {
+  var moved = vec4f(0.0); // heat in from the lit pots, from the floor; out by chilling, by cooling
   var p = V[POS(i)].xyz;
   V[PREV(i)] = vec4f(p, F[TEMP(i)]);
   var t = F[TEMP(i)];
@@ -288,27 +342,47 @@ fn drift(@builtin(global_invocation_id) id: vec3u) {
   let fl = floorAt(p.z);
   // heat.js nextTemperature: cooling (slower in a floor pot, heat.js RESERVE_COOLING), then the
   // contact heat near the floor.
-  if (t > 0.0) { t -= skewedNormal(i, 1u, 0.25, 2.75, 1.8) * P.cooling * select(1.0, P.reserveCool, p.y < fl); }
+  if (t > 0.0) {
+    let c = min(t, skewedNormal(i, 1u, 0.25, 2.75, 1.8) * P.cooling * select(1.0, P.reserveCool, p.y < fl));
+    t -= c;
+    moved.w += c;
+  }
   let fromFloor = p.y - fl;
   if (fromFloor < P.refH * 0.2 && t < P.maxTemp) {
     let d = max(1.0, abs(fromFloor));
     let inc = skewedNormal(i, 3u, 0.0, 5.0, 1.0) / d * heaterPower(p.x, p.z) * P.heat;
-    t += inc;
-    if (abs(fromFloor) < P.size) { t += inc * inc; }
+    var add = inc;
+    if (abs(fromFloor) < P.size) { add += inc * inc; }
+    let t0 = t;
+    t = min(P.maxTemp, t + add);
+    moved.y += t - t0;
   }
-  // the lit pots: their own lava in full, the lava above a Gaussian over the core and up the reach
+  // The lit pots: their own lava in full, the lava above a Gaussian over the core and up the reach.
+  // The chilled bottles (the grid's drops) the same turned over: their own lava cooled in full, the
+  // lava under the mouth a Gaussian down from the ceiling.
+  let nc = f32(P.nCeil);
   for (var e = 0u; e < P.elements; e++) {
     let el = W.el[e];
     let heat = el.heat * el.glow * P.heat;
     if (heat <= 0.0) { continue; }
+    let chill = el.pot < nc;
     if (home >= 0.0) {
-      if (home == el.pot) { t = max(t, min(P.maxTemp, t + heat)); }
+      if (home == el.pot) {
+        let t0 = t;
+        if (chill) { t = max(0.0, t - heat); moved.z += t0 - t; }
+        else { t = max(t, min(P.maxTemp, t + heat)); moved.x += t - t0; }
+      }
       continue;
     }
     let dx = (p.x - el.x) * el.radius / el.half;
     let dz = (p.z - el.z) * el.radius / el.halfZ;
-    let d2 = (dx * dx + dz * dz + fromFloor * fromFloor) / (el.radius * el.radius);
-    if (d2 < 4.0) { t = min(P.maxTemp, t + heat * exp(-d2)); }
+    let dy = select(fromFloor, ceilAt(p.z) - p.y, chill);
+    let d2 = (dx * dx + dz * dz + dy * dy) / (el.radius * el.radius);
+    if (d2 < 4.0) {
+      let t0 = t;
+      if (chill) { t = max(0.0, t - heat * exp(-d2)); moved.z += t0 - t; }
+      else { t = min(P.maxTemp, t + heat * exp(-d2)); moved.x += max(0.0, t - t0); }
+    }
   }
   // Fingers: the ray from the camera through the pointer; push (1) moves the lava with the pointer
   // and away from the ray, heat (2) as the 2D finger's. Not in the pots.
@@ -340,9 +414,17 @@ fn drift(@builtin(global_invocation_id) id: vec3u) {
   var v = V[VEL(i)].xyz;
   if (P.wobble > 0.0) { v += (driftV - v) * max(min(1.0, P.dt / P.wobble), stirred); } else { v = driftV; }
   V[VEL(i)] = vec4f(v, 0.0);
+  let was = p;
   p = contain(i, p + (v + finger) * P.dt);
+  let hi = ceilAt(p.z) - 0.15 * P.refH;
+  let lo = fl + 0.3 * P.refH;
+  if (was.y >= hi && p.y < hi) { atomicAdd(&A[CNT(8u)], 1u); }
+  if (was.y < hi && p.y >= hi) { atomicAdd(&A[CNT(9u)], 1u); }
+  if (was.y < lo && p.y >= lo) { atomicAdd(&A[CNT(10u)], 1u); }
+  if (was.y >= lo && p.y < lo) { atomicAdd(&A[CNT(11u)], 1u); }
   V[PX(i)] = vec4f(p, 0.0);
   V[POS(i)] = vec4f(p, t);
+  return moved;
 }
 
 @compute @workgroup_size(256)
@@ -650,6 +732,13 @@ export const SIM_DEFAULTS = {
   elementLifeScale: 4, floorHeat: 0.2, floorGlow: 2, touchHeat: 12, fingerOverride: 4,
   wallNear: 1, wallPull: 0, reserveCooling: 0.3, glassConduction: 0.3
 }
+// The firing's knobs (see createSim's firing): heatSpots the Period, elementLife the Duration,
+// elementRate the clocks' lightings a Period; groups and drops the grid's events a Period at the
+// floor and the ceiling, spread (cells) and cap their size, chill the bottles' cooling over the heat.
+export const FIRE_DEFAULTS = {
+  heatSpots: SIM_DEFAULTS.heatSpots, elementLife: SIM_DEFAULTS.elementLife, elementHeat: SIM_DEFAULTS.elementHeat, elementRate: SIM_DEFAULTS.elementRate,
+  groups: 1.25, drops: 2, spread: 1.5, cap: 12, chill: 1
+}
 const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
 const WARMUP = 0.5
@@ -740,7 +829,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     V: storage(7 * vec4Bytes),
     F: storage(6 * capacity * 4),
     U: storage((2 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
-    A: storage((cells + 1) * 4),
+    A: storage((cells + 1 + COUNTERS) * 4),
     BOT: storage(MAX_POTS * POT_FLOATS * 4),
     G: device.createBuffer({ size: 19 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   }
@@ -763,11 +852,29 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     device.queue.writeBuffer(buffers.G, 0, g)
   }
 
-  // the heater's clocks (simulation.js step, ELEMENTS_ARE_CUPS)
-  const elements = layout.elements.slice(0, MAX_ELEMENTS)
+  // The firing. Two ways:
+  //   clocks (the random layout's): simulation.js step with ELEMENTS_ARE_CUPS, each floor pot on its
+  //     own clock, elementRate lightings per heatSpots seconds shared out by weight.
+  //   groups (the grid's; Robert: "then we also need the firing strategy to pick one plus some
+  //     neighbors on a normal distribution to trigger lava blobs to fire"): an event picks one unlit
+  //     pot at random, every other unlit pot joins it with a chance exp(-d^2 / (2 Spread^2)), d its
+  //     distance from the first in grid cells (x in cells across, z in rows), the nearest Cap of them
+  //     kept, and all light together at one heat and for one life, so their lava rises as one blob from
+  //     wherever the first pot was. Events come every Period / Groups seconds (Period the 2D lamp's
+  //     Heat, 15 s), each wait 0.5 to 1.5 of that as the 2D clocks draw theirs; a life is the 2D
+  //     lamp's Burn draw (a third of Duration to Duration) and the heat its Element draw (3/8 of it to
+  //     it), the first event at the end of the warm up and 1.5 times hotter, as the 2D kick off. The
+  //     ceiling's bottles the same on their own clock (Drops per Period): a chilled bottle's lava cools
+  //     by the heat's draw times Chill a step (the same sine over its life), and the lava under its
+  //     mouth by a Gaussian, so a group's lava goes cold and heavy together and drops as one.
+  const elements = layout.elements
+  const chillers = layout.chillers || []
+  const grid = layout.grid
   let heaterTime = 0
   let kicked = false
+  let chillKicked = false
   const randomRange = (a, b) => a + (b - a) * rnd()
+  const fired = [] // the groups' log, for measuring: { t, chill, pots, x, z, heat, life }
   function ignite (el, o) {
     el.heat = randomRange(o.elementHeat * ELEMENT_HEAT[0] / ELEMENT_HEAT[1], o.elementHeat) * (el.kickOff ? FIRST_BOOST : 1)
     el.kickOff = false
@@ -780,9 +887,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     el.life = randomRange(o.elementLife * ELEMENT_LIFE[0] / ELEMENT_LIFE[1], o.elementLife) * lifeScale
     el.next = 0
   }
-  function tickElements (dt, o) {
-    heaterTime += dt
-    if (heaterTime < WARMUP || !(o.heatSpots > 0)) { for (const el of elements) el.glow = 0; return }
+  function tickClocks (o) {
     let weight = 0
     for (const el of elements) weight += el.weight
     if (!kicked && elements.length) {
@@ -800,9 +905,56 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
         }
         if (heaterTime >= el.next) ignite(el, o)
       }
-      el.glow = el.heat > 0 ? Math.sin(Math.PI * (heaterTime - el.start) / el.life) : 0
     }
   }
+  function pickGroup (list, o) {
+    const free = list.filter(el => !(el.heat > 0))
+    if (!free.length) return []
+    const first = free[Math.floor(rnd() * free.length)]
+    const sd = Math.max(1e-3, o.spread)
+    // the grid's cells; the random layout has none, so a cell is taken as 150 units (about a pot)
+    const cx = grid ? grid.cx : 150
+    const cz = grid ? grid.cz : 150
+    const out = [{ el: first, d: 0 }]
+    for (const el of free) {
+      if (el === first) continue
+      const d = Math.hypot((el.x - first.x) / cx, (el.z - first.z) / cz)
+      if (rnd() < Math.exp(-d * d / (2 * sd * sd))) out.push({ el, d })
+    }
+    out.sort((a, b) => a.d - b.d)
+    return out.slice(0, Math.max(1, Math.round(o.cap))).map(g => g.el)
+  }
+  function fireGroup (list, o, chill) {
+    const group = pickGroup(list, o)
+    if (!group.length) return
+    const boost = chill || kicked ? 1 : FIRST_BOOST
+    const heat = randomRange(o.elementHeat * ELEMENT_HEAT[0] / ELEMENT_HEAT[1], o.elementHeat) * boost * (chill ? o.chill : 1)
+    const life = randomRange(o.elementLife * ELEMENT_LIFE[0] / ELEMENT_LIFE[1], o.elementLife)
+    for (const el of group) {
+      el.heat = heat; el.start = heaterTime; el.life = life
+      el.half = el.coreMax; el.halfZ = round ? el.coreMax : el.halfT
+    }
+    const mean = k => group.reduce((s, el) => s + el[k], 0) / group.length
+    fired.push({ t: +heaterTime.toFixed(2), chill, pots: group.length, x: Math.round(mean('x')), z: Math.round(mean('z')), heat: +heat.toFixed(2), life: +life.toFixed(2) })
+    if (fired.length > 500) fired.shift()
+  }
+  const clocks = { heat: 0, chill: 0 }
+  function tickGroups (o) {
+    const wait = rate => o.heatSpots / Math.max(1e-3, rate) * randomRange(0.5, 1.5)
+    for (const el of [...elements, ...chillers]) if (el.heat > 0 && heaterTime - el.start > el.life) el.heat = 0
+    if (!kicked) { fireGroup(elements, o, false); kicked = true; clocks.heat = heaterTime + wait(o.groups) }
+    if (!chillKicked) { chillKicked = true; clocks.chill = heaterTime + wait(o.drops) * rnd() }
+    if (o.groups > 0 && heaterTime >= clocks.heat) { fireGroup(elements, o, false); clocks.heat = heaterTime + wait(o.groups) }
+    if (o.drops > 0 && chillers.length && heaterTime >= clocks.chill) { fireGroup(chillers, o, true); clocks.chill = heaterTime + wait(o.drops) }
+  }
+  function tickElements (dt, o) {
+    heaterTime += dt
+    if (heaterTime < WARMUP || !(o.heatSpots > 0)) { for (const el of elements) el.glow = 0; return }
+    if (o.mode === 'groups') tickGroups(o); else tickClocks(o)
+    for (const el of elements) el.glow = el.heat > 0 ? Math.sin(Math.PI * (heaterTime - el.start) / el.life) : 0
+    for (const el of chillers) el.glow = el.heat > 0 ? Math.sin(Math.PI * (heaterTime - el.start) / el.life) : 0
+  }
+  let lit = []
 
   const pdata = new ArrayBuffer(256)
   const pu = new Uint32Array(pdata)
@@ -822,7 +974,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pf[16] = o.conduction; pf[17] = o.wobble; pf[18] = o.kick * Math.min(1, time); pf[19] = d.cap
     pf[20] = o.viscosity; pf[21] = d.reach; pf[22] = d.share; pf[23] = d.jacobi
     pf[24] = d.damp; pf[25] = d.liftCap; pf[26] = geo.refH / 1000 * o.cooling; pf[27] = geo.refH
-    pu[28] = frame; pu[29] = elements.length; pu[30] = Math.min(MAX_TOUCHES, touches.length); pu[31] = cells
+    pu[28] = frame; pu[29] = lit.length; pu[30] = Math.min(MAX_TOUCHES, touches.length); pu[31] = cells
     pf[32] = Math.min(1, heaterTime / 2); pf[33] = d.floorHeat; pf[34] = d.floorGlow; pf[35] = o.heat
     pf[36] = d.kickBelow; pf[37] = d.fingerOverride; pu[38] = capacity; pu[39] = layout.nCeil
     pu[40] = layout.nFloor; pf[41] = round ? 1 : 0; pf[42] = geo.kindId; pf[43] = geo.radius || 0
@@ -830,7 +982,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pf[48] = d.reserveCooling; pf[49] = d.glassConduction
     device.queue.writeBuffer(buffers.params, 0, pdata)
     wf.fill(0)
-    elements.forEach((el, k) => wf.set([el.x, el.z, el.radius, el.half, el.heat, el.glow, el.halfZ, el.pot], k * 8))
+    lit.forEach((el, k) => wf.set([el.x, el.z, el.radius, el.half, el.heat, el.glow, el.halfZ, el.pot], k * 8))
     touches.slice(0, MAX_TOUCHES).forEach((t, k) => {
       const b = MAX_ELEMENTS * 8 + k * 16
       wf.set([...t.o, 0, ...t.d, 0, ...t.v, t.radius], b)
@@ -842,7 +994,10 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   }
 
   function step (encoder, dt, o, touches, passes = () => ({})) {
-    tickElements(dt, { heatSpots: SIM_DEFAULTS.heatSpots, elementRate: SIM_DEFAULTS.elementRate, elementHeat: SIM_DEFAULTS.elementHeat, elementLife: SIM_DEFAULTS.elementLife })
+    tickElements(dt, { ...FIRE_DEFAULTS, mode: layout.grid ? 'groups' : 'clocks', ...(o.fire || {}) })
+    lit = []
+    for (const el of elements) if (el.heat > 0 && el.glow > 0 && lit.length < MAX_ELEMENTS) lit.push(el)
+    for (const el of chillers) if (el.heat > 0 && el.glow > 0 && lit.length < MAX_ELEMENTS) lit.push(el)
     frame++
     writeParams(dt, o, touches)
     time += dt
@@ -869,8 +1024,25 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     return out
   }
 
+  // the counters (see CNT): heat in by the pots, by the floor, out by chilling, by cooling (each times
+  // 4), particles out of and into the bottles, out of and into the pots; cumulative, u32, wrapping
+  async function readCounters () {
+    const buf = device.createBuffer({ size: COUNTERS * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    const enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(buffers.A, (cells + 1) * 4, buf, 0, COUNTERS * 4)
+    device.queue.submit([enc.finish()])
+    await buf.mapAsync(GPUMapMode.READ)
+    const out = Array.from(new Uint32Array(buf.getMappedRange()))
+    buf.unmap(); buf.destroy()
+    return { time, heaterTime, raw: out }
+  }
+  // what each pot was filled with at the start
+  const potFill = new Array(layout.pots.length).fill(0)
+  for (const h of homes) if (h >= 0) potFill[h]++
+  layout.pots.forEach((b, k) => { b.fill = potFill[k] })
+
   return {
-    n, capacity, cells, gravity, elements, geo, layout, potParticles: homes.filter(h => h >= 0).length,
+    n, capacity, cells, gravity, elements, chillers, fired, geo, layout, potParticles: homes.filter(h => h >= 0).length, readCounters,
     grid: { lo, hi },
     posBuf: buffers.V, prevOffset: 6 * vec4Bytes,
     step, read,

@@ -33,7 +33,7 @@ import { seedRandom } from '../../src/sim/random.js'
 
 export const OUTLINE = 120
 export const POT_FLOATS = 16 + OUTLINE * 3
-export const MAX_POTS = 48
+export const MAX_POTS = 160
 const FLOOR_BULB = 0.7 // simulation.js: the floor's bulbs are 0.7 of the ceiling's for a cup of the same width
 const ELEMENT_RADIUS = [0.08, 0.2] // simulation.js
 const SPOT_SPREAD = 0.2
@@ -178,24 +178,185 @@ export function layoutPots (geo, { seed = 1, round = false } = {}) {
     }
     placed.push(...row)
   }
-  const pots = placed.slice(0, MAX_POTS)
+  return finish(placed.slice(0, MAX_POTS), geo, forms.shorter, round, { dropped, redraws })
+}
+
+// What a pot holds, in particles at the rest spacing: the 2D form's area past its line (in its own
+// frame) times its thickness (extrude), or the right half revolved (Round, Pappus: 2 pi x dA).
+// Sampled on a 64 by 64 grid over the form's box, at scale 1.
+function formMeasure (f) {
+  const N = 64
+  const y0 = Math.min(0, f.cy - f.reach, f.neckEnd)
+  const y1 = Math.max(0, f.cy + f.reach, f.neckEnd)
+  const dx = 2 * f.reach / N
+  const dy = (y1 - y0) / N
+  let area = 0
+  let turned = 0
+  for (let j = 0; j < N; j++) {
+    const y = y0 + (j + 0.5) * dy
+    if (y * f.dir < 0) continue
+    for (let i = 0; i < N; i++) {
+      const x = -f.reach + (i + 0.5) * dx
+      if (!inside2(f, x, y)) continue
+      area += dx * dy
+      if (x > 0) turned += 2 * Math.PI * x * dx * dy
+    }
+  }
+  return { area, turned }
+}
+export function potCapacity (b, round, spacing) {
+  const m = formMeasure(b)
+  return (round ? m.turned : m.area * 2 * b.halfT) / spacing ** 3
+}
+
+// The grid (Robert: "the pots don't overlap at all, which I think limits their potential
+// interaction. I'd like them to overlap as far as being completely overlapped. Like we should
+// utilize the depth to maximiz interaction. We could do several more smaller ones, then fire them
+// in random grid patterns instead of having large pots. That way a large blob could occur anywhere
+// without needing a large pot there. we'd probably do the same for the top. Like, instead of a few
+// random bottles we create an irregular grid of many smaller bottles. we'd want the bottles and pots
+// to hold roughly the same amount of lava").
+//
+// The floor's x by z area is cut into cols by rows cells. Each row is a band in z, and a pot stays
+// inside its band, so pots in different rows never touch in 3D however they sit in x: on screen a pot
+// in the back row can sit right behind one in the front row, from a sliver of overlap to completely.
+// In a row the pots take the cells in turn, the whole row shifted by a seeded fraction of a cell (so
+// the rows don't line up) and each pot moved within the room its cell leaves it (Jitter: 0 the cell's
+// middle, 1 anywhere it fits); a pot that would touch its neighbour is drawn again, and left out after
+// 40 draws. Each pot's thickness is drawn from a normal (GRID_DRAWS.thick, of the band) and its z within
+// what the band leaves it. The forms are the 2D lamp's, picked at random from its row, and each is
+// scaled so it holds Pot lava particles: a thick pot is narrow on screen, a thin one wide (Robert's
+// "a really small but pretty deep one, and a really big but very thin one"), all holding the same.
+// A form too wide for its cell is capped at the cell and made thicker to hold the same, up to the
+// band; past that it holds less (counted in the readout). Round: the form's half revolved, as deep as
+// it is wide, scaled to hold the same and capped at the band's depth and the cell's width (a round pot
+// as big as an extruded one needs more depth than a third of the tank, so at the defaults Round's pots
+// hold less; see the count). The ceiling's bottles the same, drawn on their own.
+export const GRID_DRAWS = {
+  thick: [0.75, 0.2, 0.35, 1] // mean, deviation, least, most: of the row's band (its depth less a spacing)
+}
+export function layoutGrid (geo, { seed = 1, round = false, cols: cols0 = 10, rows: rows0 = 3, jitter = 0.8, capacity = 800 } = {}) {
+  const forms = formsOf(geo.w2, geo.h2, seed)
+  const r = rng(seed ^ 0x1b873593)
+  const cyl = geo.kind === 'cylinder'
+  const s = geo.spacing
+  const gap = s
+  const halfX = cyl ? geo.radius : geo.halfX
+  const z0 = cyl ? -geo.radius : 0
+  const zSpan = cyl ? 2 * geo.radius : geo.depth
+  let cols = cols0
+  let rows = rows0
+  if (cyl) {
+    // the cylinder: as many square cells over its disc as cols by rows, those whose middle is inside
+    const c = Math.sqrt(Math.PI * geo.radius ** 2 / (cols0 * rows0))
+    cols = rows = Math.max(1, Math.round(2 * geo.radius / c))
+  }
+  if (round) {
+    // a round pot is as deep as it is wide: as many rows as hold one that size (a ball holding
+    // capacity, its radius 1.15 times over for the forms' lobes), at least one
+    const need = 2 * 1.15 * Math.cbrt(3 * capacity / (4 * Math.PI)) * s + gap
+    rows = Math.max(1, Math.min(rows, Math.floor(zSpan / need)))
+    if (cyl) cols = rows
+  }
+  const cx = 2 * halfX / cols
+  const cz = zSpan / rows
+  const band = cz - gap
+  const placed = []
+  let dropped = 0
+  let redraws = 0
+  const measures = new Map()
+  const measureOf = f => { if (!measures.has(f)) measures.set(f, formMeasure(f)); return measures.get(f) }
+  const grid = { cols, rows, cx, cz, capacity }
+  for (const [rowForms, kind] of [[forms.ceiling, 0], [forms.floor, 1]]) {
+    if (!rowForms.length) continue
+    for (let row = 0; row < rows; row++) {
+      const shift = r() - 0.5
+      const inRow = []
+      for (let col = 0; col < cols; col++) {
+        const form = rowForms[Math.floor(r() * rowForms.length)]
+        if (cyl && Math.hypot(-halfX + (col + 0.5) * cx, z0 + (row + 0.5) * cz) > geo.radius - 0.3 * cx) continue
+        const m = measureOf(form)
+        // thickness, then the scale that makes it hold `capacity`
+        const [tm, td, tlo, thi] = GRID_DRAWS.thick
+        let T = Math.max(3 * s, band * Math.max(tlo, Math.min(thi, tm + td * r.normal())))
+        T = Math.min(T, band)
+        let scale
+        const widest = Math.max(s, (cx - gap) / 2) // the bulb's reach that fits the cell
+        if (round) {
+          scale = Math.cbrt(capacity * s ** 3 / Math.max(1e-6, m.turned))
+          scale = Math.min(scale, Math.max(s, band / 2) / form.reach, widest / form.reach)
+          T = 2 * form.reach * scale
+        } else {
+          scale = Math.sqrt(capacity * s ** 3 / Math.max(1e-6, m.area * T))
+          if (form.reach * scale > widest) {
+            scale = widest / form.reach
+            T = Math.min(band, capacity * s ** 3 / (m.area * scale * scale))
+          }
+        }
+        const b = scaled(form, scale)
+        b.halfT = T / 2
+        b.row = kind
+        b.cell = [col, row]
+        const mouth = b.w + b.rm
+        const zRoom = Math.max(0, band - T) / 2
+        const zMid = z0 + (row + 0.5) * cz
+        let ok = null
+        for (let tries = 0; tries < 40 && !ok; tries++) {
+          let xc = -halfX + (col + 0.5 + shift) * cx
+          if (xc > halfX) xc -= 2 * halfX
+          const xRoom = Math.max(0, (cx - 2 * b.reach - gap) / 2)
+          // the first draw stays in the cell's room; later ones may wander a cell either way
+          const wander = tries === 0 ? xRoom : xRoom + cx * Math.min(1, tries / 20)
+          b.x = xc + jitter * wander * (2 * r() - 1)
+          b.z = zMid + jitter * zRoom * (2 * r() - 1)
+          if (cyl) {
+            const corner = round ? Math.hypot(b.x, b.z) + mouth : Math.hypot(Math.abs(b.x) + mouth, Math.abs(b.z) + b.halfT)
+            if (corner > geo.radius - s) { redraws++; continue }
+          } else {
+            b.x = Math.max(-halfX + mouth, Math.min(halfX - mouth, b.x))
+          }
+          const hit = inRow.some(o => round
+            ? Math.hypot(o.x - b.x, o.z - b.z) < o.reach + b.reach + gap
+            : Math.abs(o.x - b.x) < o.reach + b.reach + gap && Math.abs(o.z - b.z) < o.halfT + b.halfT + gap)
+          if (hit) { redraws++; continue }
+          ok = b
+        }
+        if (ok) { ok.capacity = potCapacity(ok, round, s); inRow.push(ok) } else dropped++
+      }
+      placed.push(...inRow)
+    }
+  }
+  // the ceiling's first (the shader's rows), then the floor's
+  placed.sort((a, b) => a.row - b.row)
+  if (placed.length > MAX_POTS) dropped += placed.length - MAX_POTS
+  // Round's rows can collide with each other (a round pot is as deep as it is wide): drop the later
+  const pots = []
+  for (const b of placed.slice(0, MAX_POTS)) {
+    if (round && pots.some(o => o.row === b.row && Math.hypot(o.x - b.x, o.z - b.z) < o.reach + b.reach + gap)) { dropped++; continue }
+    pots.push(b)
+  }
+  return finish(pots, geo, forms.shorter, round, { dropped, redraws, grid })
+}
+
+// The heaters (every floor pot, simulation.js layoutElements with ELEMENTS_ARE_CUPS: the numbers its
+// clock and its core are drawn from, the cup's width the bulb's over FLOOR_BULB) and the chillers
+// (every ceiling bottle, the same numbers, for the grid's drops), then the extents.
+function finish (pots, geo, shorter, round, extra) {
+  const cyl = geo.kind === 'cylinder'
   const nCeil = pots.filter(b => !b.row).length
-  // simulation.js layoutElements with ELEMENTS_ARE_CUPS: each floor pot is a heating element; the
-  // numbers its clock and its core are drawn from (the cup's width is the bulb's over FLOOR_BULB).
-  const shorter = forms.shorter
   const span = cyl ? 2 * geo.radius : 2 * geo.halfX
   const elements = []
+  const chillers = []
   pots.forEach((b, k) => {
-    if (!b.row) return
     const a = b.R / FLOOR_BULB // the cup's half width
     const fr = Math.max(0.03, 2 * b.R / shorter)
     const from = cyl ? Math.hypot(b.x, b.z) : Math.abs(b.x)
     const d = from / span / SPOT_SPREAD
     const weight = (0.25 + 0.75 * Math.exp(-d * d / 2)) * ELEMENT_RADIUS[0] / Math.max(ELEMENT_RADIUS[0], fr)
     const coreMin = Math.min(a, ELEMENT_CORE * shorter)
-    elements.push({ pot: k, x: b.x, z: b.z, radius: fr * shorter, coreMin, coreMax: a, half: coreMin, halfZ: round ? coreMin : b.halfT, halfT: b.halfT, areaRatio: (2 * a) ** 2 / (CUP_SMALLEST * shorter) ** 2, weight, heat: 0, start: 0, life: 0, next: 0, fresh: true, glow: 0 })
+    const el = { pot: k, x: b.x, z: b.z, cell: b.cell, radius: fr * shorter, coreMin, coreMax: a, half: coreMin, halfZ: round ? coreMin : b.halfT, halfT: b.halfT, areaRatio: (2 * a) ** 2 / (CUP_SMALLEST * shorter) ** 2, weight, heat: 0, start: 0, life: 0, next: 0, fresh: true, glow: 0 }
+    ;(b.row ? elements : chillers).push(el)
   })
-  // extents, for the grid and the field
   const lo = [Infinity, Infinity, Infinity]
   const hi = [-Infinity, -Infinity, -Infinity]
   for (const b of pots) {
@@ -207,7 +368,7 @@ export function layoutPots (geo, { seed = 1, round = false } = {}) {
     const ext = [[b.x - b.reach, b.x + b.reach], [y0, y1], [b.z - zr, b.z + zr]]
     for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], ext[i][0]); hi[i] = Math.max(hi[i], ext[i][1]) }
   }
-  return { pots, nCeil, nFloor: pots.length - nCeil, elements, dropped, redraws, shorter, bounds: pots.length ? { lo, hi } : null }
+  return { pots, nCeil, nFloor: pots.length - nCeil, elements, chillers, shorter, bounds: pots.length ? { lo, hi } : null, grid: null, ...extra }
 }
 
 // The table the shader reads, POT_FLOATS a pot: x, z, dir, w, rm, rs, yf, neckEnd, cy, R, reach,

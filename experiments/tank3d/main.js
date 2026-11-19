@@ -9,11 +9,11 @@
 // starts at a quarter of the screen's height (a blob a tenth of the height across has room for two
 // or three side by side in depth, a ring splash needs about that), with a knob from a sliver to the
 // full height.
-import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS } from './sim.js'
+import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS, FIRE_DEFAULTS } from './sim.js'
 import { createRenderer, RENDER_PHASES } from './render.js'
 import { themes, readThemeLink } from './themes.js'
 import { buildGeometry, inView, SPACING } from './geometry.js'
-import { layoutPots } from './pots.js'
+import { layoutPots, layoutGrid } from './pots.js'
 
 const PHASES = [...SIM_PHASES, ...RENDER_PHASES]
 const FRAME = 1 / 60
@@ -28,6 +28,23 @@ const defaults = {
   // showed as a sliver along the bottom
   pool: 0.2,
   round: false, // the pots revolved (round) instead of extruded
+  // The pots and bottles (pots.js layoutGrid): an irregular grid over the floor's x by z, cols across
+  // and rows in depth, each pot and bottle holding potLava particles; or the random layout before it.
+  layout: 'grid',
+  cols: 10,
+  rows: 3,
+  jitter: 0.8,
+  potLava: 800,
+  // The firing (sim.js): groups (the grid's) or clocks (each pot its own, the 2D lamp's)
+  firing: 'groups',
+  period: FIRE_DEFAULTS.heatSpots, // the 2D lamp's Heat, seconds
+  duration: FIRE_DEFAULTS.elementLife, // the 2D lamp's Burn, seconds (a life is a third of it to it)
+  groups: FIRE_DEFAULTS.groups, // floor groups a period
+  drops: FIRE_DEFAULTS.drops, // ceiling groups a period
+  spread: FIRE_DEFAULTS.spread, // a group's normal, sd in grid cells
+  cap: FIRE_DEFAULTS.cap, // the most pots in a group
+  chill: FIRE_DEFAULTS.chill, // a chilled bottle's cooling, of a lit pot's heat
+  pulses: FIRE_DEFAULTS.elementRate, // the clocks' lightings a period
   fit: true, // the tank as the view's truncated pyramid (Robert: "fit to view is a smart optimization there. I like it.")
   peek: false, // orbit outside, for tuning
   spin: 0.5, // the cylinder's turn, revolutions a minute
@@ -102,7 +119,10 @@ export async function start () {
   function rebuild () {
     if (sim) sim.destroy()
     geo = buildGeometry(opts, aspect())
-    const layout = layoutPots({ ...geo.potGeo, floorMin: geo.floorMin, ceilMax: geo.ceilMax }, { seed: opts.seed, round: opts.round })
+    const potGeo = { ...geo.potGeo, floorMin: geo.floorMin, ceilMax: geo.ceilMax }
+    const layout = opts.layout === 'random'
+      ? layoutPots(potGeo, { seed: opts.seed, round: opts.round })
+      : layoutGrid(potGeo, { seed: opts.seed, round: opts.round, cols: opts.cols, rows: opts.rows, jitter: opts.jitter, capacity: opts.potLava })
     sim = createSim(device, { geo, layout, pool: opts.pool, round: opts.round, seed: opts.seed })
     attachField()
     due = 0
@@ -275,6 +295,22 @@ export async function start () {
   reset.addEventListener('click', rebuild)
   boxRow.append(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded'), toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view'), toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the pots'), toggle('Pause', 'paused'), reroll, reset)
   panel.append(boxRow)
+  heading('Pots')
+  select('Layout', 'layout', [['grid', 'Grid'], ['random', 'Random (before)']], () => { rebuild(); showMode() })
+  slider('Grid x', 'cols', 1, 24, 1, rebuild, 'Pots across the floor (and bottles across the ceiling)')
+  slider('Grid z', 'rows', 1, 6, 1, rebuild, 'Rows of pots in depth; a pot stays in its row, so rows overlap on screen but never touch')
+  slider('Jitter', 'jitter', 0, 1, 0.05, rebuild, 'How far a pot moves in the room its cell leaves it (0 the middle)')
+  slider('Pot lava', 'potLava', 100, 3000, 50, rebuild, 'What every pot and bottle holds, in particles (each form scaled to it)')
+  heading('Firing')
+  select('Firing', 'firing', [['groups', 'Groups'], ['clocks', 'Clocks (each pot)']], showMode)
+  slider('Period', 'period', 2, 60, 1, null, 'The 2D lamp\'s Heat: seconds the rates are counted over')
+  slider('Duration', 'duration', 1, 40, 1, null, 'The 2D lamp\'s Burn: a firing lasts a third of it to it')
+  slider('Groups', 'groups', 0, 12, 0.25, null, 'Floor groups fired a period')
+  slider('Drops', 'drops', 0, 12, 0.25, null, 'Ceiling groups chilled a period')
+  slider('Spread', 'spread', 0, 4, 0.05, null, 'A group\'s reach: the normal\'s deviation in grid cells')
+  slider('Cap', 'cap', 1, 30, 1, null, 'The most pots in a group')
+  slider('Chill', 'chill', 0, 4, 0.05, null, 'A chilled bottle\'s cooling, of a lit pot\'s heat')
+  slider('Pulses', 'pulses', 0, 16, 0.25, null, 'Clocks: lightings a period, shared by the pots')
   heading('Look')
   select('Theme', 'theme', themeList.map(t => [t.name, t.name]), applyBg)
   slider('Blob size', 'blob', 1, 3, 0.05)
@@ -297,11 +333,17 @@ export async function start () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
+    for (const k of ['cols', 'rows', 'jitter', 'potLava']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
+    for (const k of ['groups', 'drops', 'spread', 'cap', 'chill']) controls[k].row.style.display = opts.firing === 'groups' ? '' : 'none'
+    controls.pulses.row.style.display = opts.firing === 'clocks' ? '' : 'none'
     help.textContent = (opts.peek ? 'Peek: drag orbits, wheel zooms, shift drag cuts, right drag heats' : 'Drag: push the lava, right drag: heat') + ', H hides the panel'
   }
   function showScene () {
     if (!sim) return
-    countRow.textContent = `${sim.n.toLocaleString()} particles, ${sim.potParticles.toLocaleString()} in ${sim.layout.nFloor} floor pots, ${sim.layout.nCeil} ceiling bottles${sim.layout.dropped ? `, ${sim.layout.dropped} left out (no room)` : ''}`
+    const caps = row => sim.layout.pots.filter(b => b.row === row && b.capacity).map(b => b.capacity)
+    const range = a => a.length ? `, holding ${Math.round(Math.min(...a))} to ${Math.round(Math.max(...a))}` : ''
+    const g = sim.layout.grid
+    countRow.textContent = `${sim.n.toLocaleString()} particles, ${sim.potParticles.toLocaleString()} in ${sim.layout.nFloor} floor pots${range(caps(1))}, ${sim.layout.nCeil} ceiling bottles${range(caps(0))}${g ? `, grid ${g.cols} by ${g.rows}` : ''}${sim.layout.dropped ? `, ${sim.layout.dropped} left out (no room)` : ''}`
   }
 
   function resize () {
@@ -319,7 +361,8 @@ export async function start () {
   showMode()
 
   // ---- loop
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass })
+  const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
   const viewOpts = () => ({ iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade })
   let last = performance.now()
   let frame = 0
@@ -490,6 +533,126 @@ export async function start () {
     return sim.time
   }
 
+  // Pieces of free lava (not in a pot), joined particle to particle within 1.5 spacings (the metaball
+  // surface joins about that close). For each: its size, middle, lowest point above the floor under
+  // it (free when over two spacings: pinched off the pool, rising or falling), top, z extent and mean
+  // temperature (buoyant when over gravity: rising).
+  function piecesOf (p, n) {
+    const link = 1.5 * SPACING
+    const free = []
+    for (let i = 0; i < n; i++) {
+      const y = p[4 * i + 1]; const z = p[4 * i + 2]
+      if (y < geo.floorAt(z) - 0.5 || y > geo.ceilAt(z) + 0.5) continue
+      free.push(i)
+    }
+    const parent = new Int32Array(free.length).map((_, k) => k)
+    const find = k => { while (parent[k] !== k) { parent[k] = parent[parent[k]]; k = parent[k] } return k }
+    const cells = new Map()
+    const key = (a, b, c) => (a + 1024) * 4194304 + (b + 1024) * 2048 + (c + 1024)
+    free.forEach((i, k) => {
+      const c = [0, 1, 2].map(j => Math.floor(p[4 * i + j] / link))
+      const kk = key(...c)
+      let list = cells.get(kk)
+      if (!list) cells.set(kk, list = [])
+      list.push(k)
+    })
+    const l2 = link * link
+    free.forEach((i, k) => {
+      const c = [0, 1, 2].map(j => Math.floor(p[4 * i + j] / link))
+      for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
+        const list = cells.get(key(c[0] + a, c[1] + b, c[2] + d))
+        if (!list) continue
+        for (const m of list) {
+          if (m <= k) continue
+          const j = free[m]
+          const dx = p[4 * i] - p[4 * j]; const dy = p[4 * i + 1] - p[4 * j + 1]; const dz = p[4 * i + 2] - p[4 * j + 2]
+          if (dx * dx + dy * dy + dz * dz < l2) { const ra = find(k); const rb = find(m); if (ra !== rb) parent[ra] = rb }
+        }
+      }
+    })
+    const groups = new Map()
+    free.forEach((i, k) => {
+      const r = find(k)
+      let g = groups.get(r)
+      if (!g) groups.set(r, g = { n: 0, x: 0, y: 0, z: 0, t: 0, lift: Infinity, top: -Infinity, z0: Infinity, z1: -Infinity, x0: Infinity, x1: -Infinity })
+      const x = p[4 * i]; const y = p[4 * i + 1]; const z = p[4 * i + 2]
+      g.n++; g.x += x; g.y += y; g.z += z; g.t += p[4 * i + 3]
+      g.lift = Math.min(g.lift, y - geo.floorAt(z)); g.top = Math.max(g.top, y)
+      g.z0 = Math.min(g.z0, z); g.z1 = Math.max(g.z1, z); g.x0 = Math.min(g.x0, x); g.x1 = Math.max(g.x1, x)
+    })
+    const out = []
+    for (const g of groups.values()) {
+      if (g.n < 20) continue
+      out.push({ n: g.n, x: Math.round(g.x / g.n), y: Math.round(g.y / g.n), z: Math.round(g.z / g.n), t: Math.round(g.t / g.n), lift: Math.round(g.lift), top: Math.round(g.top), zSpan: Math.round(g.z1 - g.z0), x0: Math.round(g.x0), x1: Math.round(g.x1) })
+    }
+    out.sort((a, b) => b.n - a.n)
+    return { free: free.length, pieces: out }
+  }
+  // A trial: a fresh lamp with `changes`, lava time run as fast as the GPU finishes it (ten steps a
+  // submission, each waited for: never more than one submission in flight), sampled every `every`
+  // lava seconds: the pieces, the counters, the lava out of view. Draws nothing.
+  async function trial ({ changes = {}, seconds = 120, every = 2, chunk = 10 } = {}) {
+    Object.assign(opts, changes)
+    for (const k of Object.keys(changes)) if (controls[k]) controls[k].set()
+    rebuild()
+    running = false
+    await device.queue.onSubmittedWorkDone()
+    const s = sim
+    const mid = geo.kind === 'cylinder' ? geo.height / 2 : geo.Hs / 2
+    const g = s.gravity * opts.gravity
+    const samples = []
+    let prev = await s.readCounters()
+    const t0 = performance.now()
+    let stepMs = 0
+    while (s.time < seconds - 1e-6) {
+      const end = Math.min(seconds, s.time + every)
+      while (s.time < end - 1e-6) {
+        const enc = device.createCommandEncoder()
+        for (let k = 0; k < chunk && s.time < end - 1e-6; k++) s.step(enc, FRAME, simOpts(), [])
+        const a = performance.now()
+        device.queue.submit([enc.finish()])
+        await device.queue.onSubmittedWorkDone()
+        stepMs += performance.now() - a
+      }
+      const c = await s.readCounters()
+      const d = c.raw.map((v, k) => ((v - prev.raw[k]) >>> 0))
+      const dt = c.time - prev.time
+      prev = c
+      const p = await s.read()
+      const pc = piecesOf(p, s.n)
+      const h = await hidden()
+      const rising = pc.pieces.filter(q => q.lift > 2 * SPACING && q.t > g)
+      const atMiddle = pc.pieces.filter(q => q.lift > 2 * SPACING && q.top >= mid)
+      // separate free pieces in front of each other: screen boxes overlapping (x and y), different z
+      const fr = pc.pieces.filter(q => q.lift > 2 * SPACING)
+      let screenPairs = 0
+      for (let a = 0; a < fr.length; a++) for (let b = a + 1; b < fr.length; b++) {
+        const A = fr[a]; const B = fr[b]
+        if (Math.min(A.x1, B.x1) > Math.max(A.x0, B.x0) && Math.abs(A.y - B.y) < 2 * SPACING + 0.5 * Math.cbrt(Math.max(A.n, B.n)) * SPACING) screenPairs++
+      }
+      const freeLava = fr.reduce((t, q) => t + q.n, 0)
+      samples.push({
+        t: +c.time.toFixed(1),
+        // per lava minute: heat (temperature units) in by the pots, the floor, out by chilling, cooling; particles out of and into the bottles and the pots
+        perMin: { potHeat: Math.round(d[0] / 4 / dt * 60), floorHeat: Math.round(d[1] / 4 / dt * 60), chill: Math.round(d[2] / 4 / dt * 60), cool: Math.round(d[3] / 4 / dt * 60), bottleOut: Math.round(d[4] / dt * 60), bottleIn: Math.round(d[5] / dt * 60), potOut: Math.round(d[6] / dt * 60), potIn: Math.round(d[7] / dt * 60), fallDown: Math.round(d[8] / dt * 60), fallUp: Math.round(d[9] / dt * 60), riseUp: Math.round(d[10] / dt * 60), riseDown: Math.round(d[11] / dt * 60) },
+        meanT: Math.round(Array.from({ length: s.n }, (_, i) => p[4 * i + 3]).reduce((a, b) => a + b, 0) / s.n),
+        inBottles: (() => { let k = 0; for (let i = 0; i < s.n; i++) if (p[4 * i + 1] > geo.ceilAt(p[4 * i + 2]) + 0.5) k++; return k })(),
+        freePieces: fr.length,
+        freeLava,
+        atMiddle: atMiddle.map(q => q.n),
+        rising: rising.slice(0, 3).map(q => ({ n: q.n, x: q.x, y: q.y, z: q.z, zSpan: q.zSpan })),
+        deepShare: freeLava ? +(fr.filter(q => q.zSpan > 0.5 * (geo.depthSpan || 1)).reduce((t, q) => t + q.n, 0) / freeLava).toFixed(3) : 0,
+        screenPairs,
+        outShare: h ? +h.outShare.toFixed(3) : null
+      })
+    }
+    const wall = performance.now() - t0
+    running = true
+    last = performance.now()
+    nextFrame()
+    return { n: s.n, potParticles: s.potParticles, nFloor: s.layout.nFloor, nCeil: s.layout.nCeil, grid: s.layout.grid, fired: s.fired.slice(), wallMs: Math.round(wall), gpuMsPerStep: +(stepMs / (seconds * 60)).toFixed(2), samples }
+  }
+
   // A frame as a JPEG data URL, drawn into a texture and read back (for screenshots when the page is
   // not on screen).
   async function capture (quality = 0.9) {
@@ -522,6 +685,8 @@ export async function start () {
   window.tank3d = {
     advance,
     capture,
+    trial,
+    piecesOf,
     opts, defaults, timing, hidden, benchPasses, orbitCam, camera,
     get sim () { return sim },
     get geo () { return geo },
