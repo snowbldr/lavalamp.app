@@ -1,0 +1,109 @@
+// The containers and their cameras. Axes, as agreed with Robert: x the width (left to right), y the
+// height (up), z the depth (0 at the screen's glass, positive into the monitor).
+//
+// The tank (Robert: "we imagine that there's a glass tank ... you can imagine the screen is pressed
+// against one side of the tank ... The width and height of the tank need to be big enough such that
+// the back panel of the tank takes up the entire width of the screen ... no edge of the glass should
+// be visible"). The screen is the front glass, Hs tall (the lamp's height: Grain spacings) and
+// Hs times the aspect wide, its bottom edge at y = 0. The camera sits on the screen's axis a
+// distance L in front of it, L = (Hs / 2) / tan(FOV / 2), so the z = 0 plane exactly fills the canvas
+// at any aspect. At depth D the view is (L + D) / L times as big, so the tank is that much wider and
+// taller than the screen: its back panel is exactly the view at z = D, and its side, top and bottom
+// walls lie outside the view everywhere in front of it (they meet the view only along the back
+// panel's edges). The floor is then Hs D / (2 L) below the screen's bottom edge at the front: the lava
+// lying there near the glass is out of sight, the cost of a rectangular tank. Fit to view makes the
+// tank the view itself, a truncated pyramid (each wall a plane through the view's edge), so nothing
+// is hidden, at the price of a floor sloping down into the monitor and walls flaring out.
+//
+// The cylinder (Robert: "a cylinder instead of a box. Again big enough so the top and the bottom fill
+// the whole screen at the back and wide enough that it fills the whole screen and being viewed from
+// the outside, then we rotate the lavalamp while it's playing"): upright, its axis the y axis at
+// x = z = 0, its floor at y = 0, Hc tall (Grain spacings). The camera looks at the axis from Dc away,
+// at half height. It covers the screen sideways when its silhouette's half angle, asin(Rc / Dc), is
+// the view's horizontal half angle; and top to bottom when the far rim, Dc + Rc away, is at the
+// view's top and bottom: Hc / 2 = tan(FOV / 2) (Dc + Rc). Both at once fix its shape for a FOV and
+// aspect (at 36 degrees and 16:9, Rc = 0.513 Hc, Dc = 1.026 Hc): the Depth knob does not apply. The
+// camera turns about the axis (Spin), the lava does not.
+
+export const SPACING = 25 / 2.45 // sim units between particles at rest (the pilot's measured spacingRatio)
+
+const norm = v => { const l = Math.hypot(...v); return v.map(x => x / l) }
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+const plane = (n0, d0) => {
+  const l = Math.hypot(...n0)
+  const n = n0.map(x => x / l)
+  const a = Math.abs(n[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0]
+  const t1 = norm(cross(n, a))
+  const t2 = cross(n, t1)
+  return { n, d: d0 / l, t1, t2 }
+}
+const NONE = { n: [0, 0, 0], d: 1e9, t1: [1, 0, 0], t2: [0, 1, 0] }
+
+// o: { container 'tank' | 'cylinder', grain, depth (of Hs), fov (degrees, vertical), fit }
+export function buildGeometry (o, aspect) {
+  const tv = Math.tan(o.fov * Math.PI / 360)
+  if (o.container === 'cylinder') {
+    const Hc = o.grain * SPACING
+    const th = tv * aspect
+    const sinH = th / Math.sqrt(1 + th * th)
+    const Dc = Hc / (2 * tv * (1 + sinH))
+    const R = sinH * Dc * 1.01 // a hair over, so the side walls never touch the screen's edge
+    const planes = [NONE, NONE, plane([0, -1, 0], 0), plane([0, 1, 0], Hc), NONE, NONE]
+    return {
+      kind: 'cylinder', kindId: 1, Hs: Hc, refH: Hc, radius: R, height: Hc, dist: Dc, tv, aspect,
+      planes, lines: [0, 0, Hc, 0], floorAt: () => 0, ceilAt: () => Hc, floorMin: 0, ceilMax: Hc,
+      box: { lo: [-R, 0, -R], hi: [R, Hc, R] },
+      span: R, // the warm up front's reach
+      depthSpan: 2 * R,
+      potGeo: { kind: 'cylinder', w2: 2 * R, h2: Hc, radius: R, spacing: SPACING },
+      camera (spin) {
+        const fwd = [Math.sin(spin), 0, Math.cos(spin)]
+        return { pos: [-fwd[0] * Dc, Hc / 2, -fwd[2] * Dc], fwd, right: norm(cross([0, 1, 0], fwd)), up: [0, 1, 0], tanHalf: tv, aspect }
+      },
+      describe: `cylinder r ${R.toFixed(0)} x ${Hc.toFixed(0)} tall (r ${(R / Hc).toFixed(3)} of the height), camera ${Dc.toFixed(0)} from the axis`
+    }
+  }
+  const Hs = o.grain * SPACING
+  const Ws = Hs * aspect
+  const L = (Hs / 2) / tv
+  const D = o.depth * Hs
+  const k = (L + D) / L
+  const hx = Ws / 2 * k
+  let planes, lines
+  if (o.fit) {
+    const sx = Ws / (2 * L)
+    const sy = Hs / (2 * L)
+    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, -sy], 0), plane([0, 1, -sy], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
+    lines = [0, -sy, Hs, sy]
+  } else {
+    const fy = Hs / 2 - Hs / 2 * k
+    const cy = Hs / 2 + Hs / 2 * k
+    planes = [plane([-1, 0, 0], hx), plane([1, 0, 0], hx), plane([0, -1, 0], -fy), plane([0, 1, 0], cy), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
+    lines = [fy, 0, cy, 0]
+  }
+  const floorAt = z => lines[0] + lines[1] * z
+  const ceilAt = z => lines[2] + lines[3] * z
+  const floorMin = Math.min(floorAt(0), floorAt(D))
+  const ceilMax = Math.max(ceilAt(0), ceilAt(D))
+  return {
+    kind: 'tank', kindId: 0, fit: !!o.fit, Hs, refH: Hs, Ws, L, depth: D, halfX: hx, tv, aspect,
+    planes, lines, floorAt, ceilAt, floorMin, ceilMax,
+    box: { lo: [-hx, floorMin, 0], hi: [hx, ceilMax, D] },
+    span: o.fit ? Ws / 2 : hx,
+    depthSpan: D,
+    // the pots' mouths sit within the floor at every depth: the back's width, or in Fit the front's
+    potGeo: { kind: 'tank', w2: 2 * hx, h2: ceilMax - floorMin, halfX: o.fit ? Ws / 2 : hx, depth: D, spacing: SPACING },
+    camera () { return { pos: [0, Hs / 2, -L], fwd: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0], tanHalf: tv, aspect } },
+    describe: `tank ${(2 * hx).toFixed(0)} x ${(ceilMax - floorMin).toFixed(0)} x ${D.toFixed(0)} (screen ${Ws.toFixed(0)} x ${Hs.toFixed(0)}, ${k.toFixed(3)} times it at the back), camera ${L.toFixed(0)} in front${o.fit ? ', fit to view' : ''}`
+  }
+}
+
+// Inside the camera's view? (the particle's centre)
+export function inView (c, p) {
+  const r = [p[0] - c.pos[0], p[1] - c.pos[1], p[2] - c.pos[2]]
+  const z = r[0] * c.fwd[0] + r[1] * c.fwd[1] + r[2] * c.fwd[2]
+  if (z <= 0) return false
+  const x = r[0] * c.right[0] + r[1] * c.right[1] + r[2] * c.right[2]
+  const y = r[0] * c.up[0] + r[1] * c.up[1] + r[2] * c.up[2]
+  return Math.abs(x) <= z * c.tanHalf * c.aspect && Math.abs(y) <= z * c.tanHalf
+}
