@@ -151,6 +151,9 @@ export async function start () {
   let stepped = 0
   const history = []
   function rebuild () {
+    // swimming, a new scene (or size, or Reset) keeps the swimmer where they are, in metres, held in
+    // the new shape's box; otherwise the camera starts over
+    const swimEye = sim && opts.camMode === 'swim' ? camera().pos.map(x => x / perMetre()) : null
     if (sim) sim.destroy()
     const n = roomCount()
     sim = createSim(device, { n, cellDiv: opts.cellDiv, merged: opts.merged, reorder: opts.reorder, shuffle: opts.shuffle, shape: container(), heaters: { count: opts.heaters, size: opts.heaterSize * perMetre(), ground: shapeById(opts.shape).ground }, floorHeat: opts.roomFloorHeat, refHeight: opts.refM * perMetre() })
@@ -159,7 +162,13 @@ export async function start () {
     due = 0
     stepped = 0
     history.length = 0
-    frameCam()
+    if (swimEye) {
+      const eye = swimEye.map(x => x * perMetre())
+      holdInBox(eye)
+      player.vel = [0, 0, 0]
+      player.moved = [0, 0, 0]
+      cam.target = add(eye, offsetDir(), -cam.dist)
+    } else frameCam()
   }
 
   // ---- timing: timestamp queries per phase when the adapter has them
@@ -187,14 +196,34 @@ export async function start () {
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
   const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l) }
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-  function frameCam () {
+  // Swim's bounds (Robert: "we should be in a bounding box maybe twice the size so we can fly out and
+  // look at the whole thing"): twice the container on each axis, centred on it, the same for every
+  // shape. holdInBox clamps an eye into it and stops the swimmer on the axes it hit.
+  const swimBox = () => ({ lo: [-sim.width, -sim.height / 2, -sim.depth], hi: [sim.width, sim.height * 1.5, sim.depth] })
+  function holdInBox (eye) {
+    const { lo, hi } = swimBox()
+    for (let i = 0; i < 3; i++) {
+      if (eye[i] < lo[i]) { eye[i] = lo[i]; if (player.vel[i] < 0) player.vel[i] = 0 }
+      if (eye[i] > hi[i]) { eye[i] = hi[i]; if (player.vel[i] > 0) player.vel[i] = 0 }
+    }
+    return eye
+  }
+  function frameCam (fromOrbit = false) {
     if (opts.camMode === 'swim') {
-      // standing on the floor in the pool near one wall, looking across the room
-      cam.dist = 0.05 * perMetre()
-      cam.yaw = 0; cam.pitch = 0.12
+      // Outside the container looking at its middle, from the side the orbit was looking from (or
+      // the orbit's starting side, from View), nine tenths of the way out to the swim box. It was
+      // the room's spawn for every shape: on the floor 1.62 m up near one wall, which in the
+      // sphere, the capsule and the lamp is under the pool (their 1 m of lava over the widest
+      // span stands 3 to 3.6 m deep in a bowl or a narrow base), so Swim began buried in lava.
+      if (!fromOrbit) { cam.yaw = 0.6; cam.pitch = 0.25 }
       player.vel = [0, 0, 0]
-      const eye = [0, 1.62 * perMetre(), sim.depth * (opts.shape === 'room' || opts.shape === 'box' ? 0.42 : 0.2)]
-      cam.target = add(eye, offsetDir(), -cam.dist)
+      player.moved = [0, 0, 0]
+      const mid = [0, sim.height / 2, 0]
+      const e = offsetDir()
+      const half = [sim.width, sim.height, sim.depth]
+      const out = Math.min(...[0, 1, 2].map(i => Math.abs(e[i]) > 1e-6 ? half[i] / Math.abs(e[i]) : Infinity)) * 0.9
+      cam.dist = 0.05 * perMetre()
+      cam.target = add(add(mid, e, out), e, -cam.dist)
       return
     }
     cam.yaw = 0.6; cam.pitch = 0.25
@@ -307,12 +336,7 @@ export async function start () {
     // walls and floors and ceiling. instead we should be in a bounding box maybe twice the size so we
     // can fly out and look at the whole thing"): held only in a box twice the container's size on
     // each axis, centred on it. Outside the container the body touches no lava.
-    const lo = [-sim.width, -sim.height / 2, -sim.depth]
-    const hi = [sim.width, sim.height * 1.5, sim.depth]
-    for (let i = 0; i < 3; i++) {
-      if (eye[i] < lo[i]) { eye[i] = lo[i]; if (player.vel[i] < 0) player.vel[i] = 0 }
-      if (eye[i] > hi[i]) { eye[i] = hi[i]; if (player.vel[i] > 0) player.vel[i] = 0 }
-    }
+    holdInBox(eye)
     const d = sub(eye, eye0)
     cam.target = add(cam.target, d)
     player.moved = add(player.moved, d)
@@ -434,6 +458,11 @@ export async function start () {
 
   // ---- panel
   const panel = document.querySelector('#panel')
+  // A choice made or a button pressed gives the keyboard back to the lamp: the keys are ignored
+  // while the panel has focus, so after picking a scene W did nothing until the canvas was clicked
+  // (and an arrow key on the focused Scene changed the shape). Sliders keep it for their arrows.
+  panel.addEventListener('change', e => { if (e.target.tagName === 'SELECT') e.target.blur() })
+  panel.addEventListener('click', e => { const b = e.target.closest('button'); if (b) b.blur() })
   const readout = document.querySelector('#readout')
   function select (label, key, choices, onChange) {
     const row = document.createElement('label')
@@ -532,7 +561,7 @@ export async function start () {
     if (mode !== 'swim' && document.pointerLockElement) document.exitPointerLock()
   }
   flyB.title = 'Orbit, or swim (first person: click to look, WASD, space and shift)'
-  flyB.addEventListener('click', () => { setCamMode(opts.camMode === 'swim' ? 'orbit' : 'swim'); frameCam() })
+  flyB.addEventListener('click', () => { setCamMode(opts.camMode === 'swim' ? 'orbit' : 'swim'); frameCam(true) })
   setCamMode(opts.camMode)
   const pauseB = toggle('Pause', 'paused')
   const snapB = toggle('Grid', 'snap')
@@ -546,7 +575,7 @@ export async function start () {
   home.textContent = 'View'
   home.title = 'Back to the outside view'
   home.title = 'Back to the start of this camera'
-  home.addEventListener('click', frameCam)
+  home.addEventListener('click', () => frameCam())
   buttons.append(flyB, snapB, invertB, pauseB, home, reset)
   panel.append(buttons)
 
