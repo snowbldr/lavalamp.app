@@ -444,6 +444,12 @@ struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4
 struct G { origin: vec4f, dims: vec4u }
 @group(0) @binding(4) var<uniform> g: G;
 @group(0) @binding(5) var<storage, read> occ: array<u32>;
+@group(0) @binding(6) var<storage, read> flist: array<u32>;
+fn ownerKey(i: u32, w: f32) -> u32 {
+  if (g.dims.w >= 2097151u) { return g.dims.w - i; }
+  let tq = u32(clamp(w * R.k.w, 0.0, 1.0) * 2047.0);
+  return (tq << 21u) | (2097151u - i);
+}
 fn occAt(c: vec3i) -> u32 {
   if (any(c < vec3i(0)) || any(c >= vec3i(g.dims.xyz))) { return 0u; }
   return occ[u32(c.x) + g.dims.x * (u32(c.y) + g.dims.y * u32(c.z))];
@@ -461,11 +467,12 @@ fn heatColor(u0: f32) -> vec3f {
 }
 
 struct VO { @builtin(position) p: vec4f, @location(0) col: vec3f, @location(1) n: vec3f, @location(2) q: vec2f }
-@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO { return cube(ii, vi / 6u, vi % 6u, false); }
+@vertex fn vsList(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO { let e = flist[4u + ii]; return cube(e >> 3u, e & 7u, vi, true); }
+fn cube(ii: u32, face: u32, vc: u32, listed: bool) -> VO {
   let p = mix(V[prevAt.x + ii], V[ii], R.k.z);
-  let face = vi / 6u;
   var corners = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
-  let corner = corners[vi % 6u];
+  let corner = corners[vc];
   var qs = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
   let q = qs[corner];
   let axis = face / 2u;
@@ -486,7 +493,7 @@ struct VO { @builtin(position) p: vec4f, @location(0) col: vec3f, @location(1) n
     centre = g.origin.xyz + (vec3f(c) + 0.5) * g.origin.w;
     drop = dot(n, u.cam.xyz - centre) <= 0.0;
     // drawn by its block's owner only, and not where another block covers the face
-    if (occAt(c) != g.dims.w - ii || occAt(c + vec3i(n)) != 0u) { drop = true; }
+    if (!listed && (occAt(c) != ownerKey(ii, p.w) || occAt(c + vec3i(n)) != 0u)) { drop = true; }
   }
   if (drop) { o.p = vec4f(2.0, 2.0, 2.0, 1.0); return o; } // off screen: clipped
   let w = centre + half * (n + a * q.x + b * q.y);
@@ -515,7 +522,8 @@ struct VO { @builtin(position) p: vec4f, @location(0) col: vec3f, @location(1) n
 `
 
 // The blocks' occupancy, Minecraft's trick: each frame every particle marks the block it is in
-// (the grid of the cube size), the lowest index owning it (atomicMax of n - i, 0 empty). The cube
+// (the grid of the cube size), the hottest owning it, ties to the lowest index (atomicMax of ownerKey,
+// 0 empty; it was the lowest index, but the sim now reorders the particles every step). The cube
 // pass then draws a block once, by its owner, and only the faces with no block beside them and
 // facing the eye; the rest of the 36 vertices collapse off screen. At 125,000 particles in the
 // room the cube pass drew every face of every particle, duplicates in a block included.
@@ -527,13 +535,44 @@ struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4
 @group(0) @binding(2) var<storage, read> V: array<vec4f>;
 @group(0) @binding(3) var<uniform> prevAt: vec4u;
 @group(0) @binding(4) var<storage, read_write> occ: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> list: array<atomic<u32>>; // draw args (4), then faces
+fn ownerKey(i: u32, w: f32) -> u32 {
+  if (g.dims.w >= 2097151u) { return g.dims.w - i; }
+  let tq = u32(clamp(w * R.k.w, 0.0, 1.0) * 2047.0);
+  return (tq << 21u) | (2097151u - i);
+}
+fn occIdx(c: vec3i) -> u32 { return u32(c.x) + g.dims.x * (u32(c.y) + g.dims.y * u32(c.z)); }
+// The faces to draw: each block's owner lists the faces of its block with no block beside them
+// (particle index times 8 plus the face), and the draw's instance count is their number. The
+// vertex pass had run 36 vertices for every particle, 44 million at 1.2 million particles, nearly
+// all thrown away.
+@compute @workgroup_size(64) fn faces(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i == 0u) { atomicStore(&list[0], 6u); }
+  if (i >= g.dims.w) { return; }
+  let q4 = mix(V[prevAt.x + i], V[i], R.k.z);
+  let p = q4.xyz;
+  let c = vec3i(floor((p - g.origin.xyz) / g.origin.w));
+  if (any(c < vec3i(0)) || any(c >= vec3i(g.dims.xyz))) { return; }
+  if (atomicLoad(&occ[occIdx(c)]) != ownerKey(i, q4.w)) { return; }
+  for (var f = 0u; f < 6u; f++) {
+    let axis = f / 2u;
+    let sgn = i32(f % 2u) * 2 - 1;
+    var nb = c;
+    nb[axis] += sgn;
+    if (all(nb >= vec3i(0)) && all(nb < vec3i(g.dims.xyz)) && atomicLoad(&occ[occIdx(nb)]) != 0u) { continue; }
+    let k = atomicAdd(&list[1], 1u);
+    atomicStore(&list[4u + k], i * 8u + f);
+  }
+}
 @compute @workgroup_size(64) fn occupy(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if (i >= g.dims.w) { return; }
-  let p = mix(V[prevAt.x + i], V[i], R.k.z).xyz;
+  let q4 = mix(V[prevAt.x + i], V[i], R.k.z);
+  let p = q4.xyz;
   let c = vec3i(floor((p - g.origin.xyz) / g.origin.w));
   if (any(c < vec3i(0)) || any(c >= vec3i(g.dims.xyz))) { return; }
-  atomicMax(&occ[u32(c.x) + g.dims.x * (u32(c.y) + g.dims.y * u32(c.z))], g.dims.w - i);
+  atomicMax(&occ[u32(c.x) + g.dims.x * (u32(c.y) + g.dims.y * u32(c.z))], ownerKey(i, q4.w));
 }
 `
 
@@ -562,16 +601,42 @@ export function createRenderer (device, format) {
   })
   const cubeModule = mod(CUBE_WGSL, 'lava3d2 cubes')
   cubeModule.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render cubes ${x.lineNum}:${x.linePos} ${x.message}`) })
+  const occupyModule = mod(OCCUPY_WGSL, 'lava3d2 occupy')
+  occupyModule.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render occupy ${x.lineNum}:${x.linePos} ${x.message}`) })
+  // explicit layouts: the occupy pass leaves the face list unused, the faces pass uses it
+  const occLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+    { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+    { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+    { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+    { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+    { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }] })
+  const occPL = device.createPipelineLayout({ bindGroupLayouts: [occLayout] })
+  const occupyPipe = device.createComputePipeline({ layout: occPL, compute: { module: occupyModule, entryPoint: 'occupy' } })
+  const facesPipe = device.createComputePipeline({ layout: occPL, compute: { module: occupyModule, entryPoint: 'faces' } })
+  const cubeLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+    { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+    { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+    { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+    { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+    { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] })
+  const cubePL = device.createPipelineLayout({ bindGroupLayouts: [cubeLayout] })
+  const cubeListPipe = device.createRenderPipeline({
+    layout: cubePL,
+    vertex: { module: cubeModule, entryPoint: 'vsList' },
+    fragment: { module: cubeModule, entryPoint: 'fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }
+  })
   const cubePipe = device.createRenderPipeline({
-    layout: 'auto',
+    layout: cubePL,
     vertex: { module: cubeModule, entryPoint: 'vs' },
     fragment: { module: cubeModule, entryPoint: 'fs', targets: [{ format }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }
   })
-  const occupyModule = mod(OCCUPY_WGSL, 'lava3d2 occupy')
-  occupyModule.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render occupy ${x.lineNum}:${x.linePos} ${x.message}`) })
-  const occupyPipe = device.createComputePipeline({ layout: 'auto', compute: { module: occupyModule, entryPoint: 'occupy' } })
   const gridBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const cubeBufs = [0, 1].map(() => device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
   let depth = null
@@ -616,9 +681,11 @@ export function createRenderer (device, format) {
     new Float32Array(gb, 0, 4).set([...gOrigin, block])
     new Uint32Array(gb, 16, 4).set([...gDims, sim.n])
     device.queue.writeBuffer(gridBuf, 0, gb)
-    const occupyBG = device.createBindGroup({ layout: occupyPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: gridBuf } }, { binding: 1, resource: { buffer: rpBuf } }, { binding: 2, resource: { buffer: sim.posBuf } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: occ } }] })
-    const cubeBGs = cubeBufs.map(buffer => device.createBindGroup({ layout: cubePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer } }, { binding: 1, resource: { buffer: rpBuf } }, { binding: 2, resource: { buffer: sim.posBuf } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: gridBuf } }, { binding: 5, resource: { buffer: occ } }] }))
-    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, racc, fieldTex, splatBG, resolveBG, coarseBG, marchBGs, cubeBGs, occ, occupyBG, owned: [racc, fieldTex, coarseTex, occ] }
+    // the face list: 4 words of draw arguments, then up to 6 faces a particle
+    const list = device.createBuffer({ size: (4 + 6 * sim.n) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC })
+    const occupyBG = device.createBindGroup({ layout: occLayout, entries: [{ binding: 0, resource: { buffer: gridBuf } }, { binding: 1, resource: { buffer: rpBuf } }, { binding: 2, resource: { buffer: sim.posBuf } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: occ } }, { binding: 5, resource: { buffer: list } }] })
+    const cubeBGs = cubeBufs.map(buffer => device.createBindGroup({ layout: cubeLayout, entries: [{ binding: 0, resource: { buffer } }, { binding: 1, resource: { buffer: rpBuf } }, { binding: 2, resource: { buffer: sim.posBuf } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: gridBuf } }, { binding: 5, resource: { buffer: occ } }, { binding: 6, resource: { buffer: list } }] }))
+    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, racc, fieldTex, splatBG, resolveBG, coarseBG, marchBGs, cubeBGs, occ, occupyBG, list, owned: [racc, fieldTex, coarseTex, occ, list] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, 0, 0, 0]))
   }
 
@@ -627,6 +694,7 @@ export function createRenderer (device, format) {
   // The look shared by the splat and the cubes: kernel, ease, neutral heat, gradient.
   function setLook (o) {
     const s = state
+    s.listed = false
     const h = Math.max(1.2, o.blob * s.spacing / s.vox)
     // density 1 at rest: particles per voxel times the kernel's volume
     const norm = (s.vox / s.spacing) ** 3 * kernelVolume(h)
@@ -647,6 +715,12 @@ export function createRenderer (device, format) {
     pass.setPipeline(occupyPipe); pass.setBindGroup(0, s.occupyBG)
     pass.dispatchWorkgroups(Math.ceil(s.sim.n / WG))
     pass.end()
+    encoder.clearBuffer(s.list, 0, 16)
+    const fp = encoder.beginComputePass()
+    fp.setPipeline(facesPipe); fp.setBindGroup(0, s.occupyBG)
+    fp.dispatchWorkgroups(Math.ceil(s.sim.n / WG))
+    fp.end()
+    s.listed = true
   }
   function buildField (encoder, o, passes = () => ({})) {
     const s = state
@@ -698,8 +772,7 @@ export function createRenderer (device, format) {
       cf[24] = 0.2; cf[25] = 1e6 // dims.x, dims.y: near and far
       cf[27] = o.snap ? 1 : 0 // dims.w: on the grid
       device.queue.writeBuffer(cubeBufs[eye], 0, cf)
-      rpass.setPipeline(cubePipe); rpass.setBindGroup(0, s.cubeBGs[eye])
-      rpass.draw(36, sim.n)
+      if (o.snap && s.listed && o.list !== false) { rpass.setPipeline(cubeListPipe); rpass.setBindGroup(0, s.cubeBGs[eye]); rpass.drawIndirect(s.list, 0) } else { rpass.setPipeline(cubePipe); rpass.setBindGroup(0, s.cubeBGs[eye]); rpass.draw(36, sim.n) }
     }
     rpass.end()
   }

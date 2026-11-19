@@ -48,7 +48,7 @@ const WG = 64
 const MAX_ELEMENTS = 32
 const MAX_TOUCHES = 4
 
-const SHADER = /* wgsl */`
+const SHADER = CELL_DIV => /* wgsl */`
 struct Params {
   n: u32, cols: u32, rows: u32, layers: u32,
   origin: vec4f,      // xyz grid origin, w cell size
@@ -268,9 +268,9 @@ fn drift(@builtin(global_invocation_id) id: vec3u) {
   V[POS(i)] = vec4f(p, t);
 }
 
-@compute @workgroup_size(${WG})
+@compute @workgroup_size(256)
 fn clearCells(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x < P.cells) { atomicStore(&A[id.x], 0u); }
+  for (var j = 0u; j < 4u; j++) { let c = id.x * 4u + j; if (c < P.cells) { atomicStore(&A[c], 0u); } }
 }
 
 @compute @workgroup_size(${WG})
@@ -282,16 +282,42 @@ fn countCells(@builtin(global_invocation_id) id: vec3u) {
   atomicAdd(&A[c], 1u);
 }
 
-// The cell starts: 256 threads each sum a run of cells, a prefix over the 256 sums, then each
-// writes its run's starts and zeroes the counts for the scatter's cursors.
+// The cell starts, a prefix sum in three levels (it was one workgroup of 256 threads, each
+// walking a run of cells: at Robert's 1.2 million particles, 1.27 million cells, 5000 cells a
+// thread, in series): each workgroup scans a block of 1024 cells (4 a thread, then a
+// Hillis-Steele scan of the 256 thread sums in shared memory) and leaves the block's sum; one
+// workgroup scans the block sums; then every cell adds its block's offset and zeroes its count
+// for the scatter's cursors.
+const SCAN_BLOCK = 1024u;
+fn BLOCKSUM(b: u32) -> u32 { return 2u * P.capacity + P.cells + 1u + b; }
 var<workgroup> sums: array<u32, 256>;
 @compute @workgroup_size(256)
-fn scan(@builtin(local_invocation_index) lid: u32) {
-  let chunk = (P.cells + 255u) / 256u;
+fn scanBlocks(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lid: u32) {
+  let base = wg.x * SCAN_BLOCK + lid * 4u;
+  var c4 = array<u32, 4>(0u, 0u, 0u, 0u);
+  for (var j = 0u; j < 4u; j++) { let c = base + j; if (c < P.cells) { c4[j] = atomicLoad(&A[c]); } }
+  let s = c4[0] + c4[1] + c4[2] + c4[3];
+  sums[lid] = s;
+  workgroupBarrier();
+  for (var off = 1u; off < 256u; off = off << 1u) {
+    var v = 0u;
+    if (lid >= off) { v = sums[lid - off]; }
+    workgroupBarrier();
+    sums[lid] += v;
+    workgroupBarrier();
+  }
+  var run = sums[lid] - s;
+  for (var j = 0u; j < 4u; j++) { let c = base + j; if (c < P.cells) { U[CELLSTART(c)] = run; run += c4[j]; } }
+  if (lid == 255u) { U[BLOCKSUM(wg.x)] = sums[255]; }
+}
+@compute @workgroup_size(256)
+fn scanSums(@builtin(local_invocation_index) lid: u32) {
+  let nb = (P.cells + SCAN_BLOCK - 1u) / SCAN_BLOCK;
+  let chunk = (nb + 255u) / 256u;
   let a = lid * chunk;
-  let b = min(a + chunk, P.cells);
+  let b = min(a + chunk, nb);
   var s = 0u;
-  for (var c = a; c < b; c++) { s += atomicLoad(&A[c]); }
+  for (var k = a; k < b; k++) { s += U[BLOCKSUM(k)]; }
   sums[lid] = s;
   workgroupBarrier();
   if (lid == 0u) {
@@ -300,11 +326,17 @@ fn scan(@builtin(local_invocation_index) lid: u32) {
     U[CELLSTART(P.cells)] = run;
   }
   workgroupBarrier();
-  var start = sums[lid];
-  for (var c = a; c < b; c++) {
-    U[CELLSTART(c)] = start;
-    start += atomicLoad(&A[c]);
-    atomicStore(&A[c], 0u);
+  var run = sums[lid];
+  for (var k = a; k < b; k++) { let x = U[BLOCKSUM(k)]; U[BLOCKSUM(k)] = run; run += x; }
+}
+@compute @workgroup_size(256)
+fn scanAdd(@builtin(global_invocation_id) id: vec3u) {
+  for (var j = 0u; j < 4u; j++) {
+    let c = id.x * 4u + j;
+    if (c < P.cells) {
+      U[CELLSTART(c)] += U[BLOCKSUM(c / SCAN_BLOCK)];
+      atomicStore(&A[c], 0u);
+    }
   }
 }
 
@@ -318,12 +350,13 @@ fn scatter(@builtin(global_invocation_id) id: vec3u) {
 }
 
 // The candidates around cell c: 9 rows (dy, dz), each the run of cells x - 1 to x + 1.
+const REACH = ${CELL_DIV};
 fn rowRun(c: vec3i, dy: i32, dz: i32) -> vec2u {
   let y = c.y + dy;
   let z = c.z + dz;
   if (y < 0 || z < 0 || y >= i32(P.rows) || z >= i32(P.layers)) { return vec2u(0u, 0u); }
-  let x0 = max(c.x - 1, 0);
-  let x1 = min(c.x + 1, i32(P.cols) - 1);
+  let x0 = max(c.x - REACH, 0);
+  let x1 = min(c.x + REACH, i32(P.cols) - 1);
   let a = cellIndex(vec3i(x0, y, z));
   let b = cellIndex(vec3i(x1, y, z)) + 1u;
   return vec2u(U[CELLSTART(a)], U[CELLSTART(b)]);
@@ -337,8 +370,8 @@ fn density(@builtin(global_invocation_id) id: vec3u) {
   let c = cellOf3(p);
   var d = 0.0;
   var dn = 0.0;
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
+  for (var dz = -REACH; dz <= REACH; dz++) {
+    for (var dy = -REACH; dy <= REACH; dy++) {
       let run = rowRun(c, dy, dz);
       for (var k = run.x; k < run.y; k++) {
         let j = U[SORTED(k)];
@@ -368,8 +401,8 @@ fn relax(@builtin(global_invocation_id) id: vec3u) {
   let ni = F[NEAR(i)];
   var own = vec3f(0.0);
   var pushed = vec3f(0.0);
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
+  for (var dz = -REACH; dz <= REACH; dz++) {
+    for (var dy = -REACH; dy <= REACH; dy++) {
       let run = rowRun(c, dy, dz);
       for (var k = run.x; k < run.y; k++) {
         let j = U[SORTED(k)];
@@ -413,8 +446,8 @@ fn kick(@builtin(global_invocation_id) id: vec3u) {
     var sum = p - V[PX(i)].xyz;
     var weight = 1.0;
     let c = cellOf3(p);
-    for (var dz = -1; dz <= 1; dz++) {
-      for (var dy = -1; dy <= 1; dy++) {
+    for (var dz = -REACH; dz <= REACH; dz++) {
+      for (var dy = -REACH; dy <= REACH; dy++) {
         let run = rowRun(c, dy, dz);
         for (var k = run.x; k < run.y; k++) {
           let j = U[SORTED(k)];
@@ -453,8 +486,8 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
     var impulse = vec3f(0.0);
     var total = 0.0;
     let c = cellOf3(p);
-    for (var dz = -1; dz <= 1; dz++) {
-      for (var dy = -1; dy <= 1; dy++) {
+    for (var dz = -REACH; dz <= REACH; dz++) {
+      for (var dy = -REACH; dy <= REACH; dy++) {
         let run = rowRun(c, dy, dz);
         for (var k = run.x; k < run.y; k++) {
           let j = U[SORTED(k)];
@@ -477,9 +510,97 @@ fn viscosity(@builtin(global_invocation_id) id: vec3u) {
   V[VELOUT(i)] = vec4f(v, 0.0);
 }
 
+// Viscosity and conduction in one walk of the neighbours: each reads only what neither writes
+// (positions, the kicked velocities, the temperatures) and writes its own out buffer, so the sums
+// are exactly the two passes' (they were two walks, a sixth of a step's neighbour work).
+@compute @workgroup_size(${WG})
+fn viscConduct(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= P.n) { return; }
+  let i = U[SORTED(id.x)];
+  let p = V[POS(i)].xyz;
+  let vi = V[VEL(i)].xyz;
+  let t = F[TEMP(i)];
+  var v = vi;
+  let visc = P.viscosity > 0.0 && P.wobble > 0.0;
+  var impulse = vec3f(0.0);
+  var total = 0.0;
+  var weight = 0.0;
+  var heat = 0.0;
+  let c = cellOf3(p);
+  for (var dz = -REACH; dz <= REACH; dz++) {
+    for (var dy = -REACH; dy <= REACH; dy++) {
+      let run = rowRun(c, dy, dz);
+      for (var k = run.x; k < run.y; k++) {
+        let j = U[SORTED(k)];
+        if (j == i) { continue; }
+        let dv = V[POS(j)].xyz - p;
+        let r = length(dv);
+        if (r >= P.radius) { continue; }
+        let g = 1.0 - r / P.radius;
+        weight += g;
+        heat += g * F[TEMP(j)];
+        if (visc && r > 0.0) {
+          let u = dv / r;
+          let approach = dot(vi - V[VEL(j)].xyz, u);
+          if (approach > 0.0) {
+            let w = min(1.0, P.dt * g * P.viscosity) * 0.5;
+            impulse += w * approach * u;
+            total += w;
+          }
+        }
+      }
+    }
+  }
+  if (total > 0.0) { v -= impulse * ((1.0 - exp(-total)) / total); }
+  V[VELOUT(i)] = vec4f(v, 0.0);
+  let around = select(t, heat / weight, weight > 0.0);
+  F[TEMPOUT(i)] = t + P.conduction * (around - t);
+}
+
 @compute @workgroup_size(${WG})
 fn copyVel(@builtin(global_invocation_id) id: vec3u) {
   if (id.x < P.n) { V[VEL(id.x)] = V[VELOUT(id.x)]; }
+}
+// The particles put in cell order, every step after the scatter: each array is gathered through
+// the sorted list into a spare section and copied back, and the list becomes the identity, so a
+// neighbour walk reads its neighbours from one run of memory instead of all over the buffers.
+// The sums are the same; only the order of the particles in the buffers changes.
+@compute @workgroup_size(${WG})
+fn gather1(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (k >= P.n) { return; }
+  let i = U[SORTED(k)];
+  V[POSOUT(k)] = V[POS(i)]; V[VELOUT(k)] = V[VEL(i)]; F[TEMPOUT(k)] = F[TEMP(i)];
+}
+@compute @workgroup_size(${WG})
+fn put1(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (k >= P.n) { return; }
+  V[POS(k)] = V[POSOUT(k)]; V[VEL(k)] = V[VELOUT(k)]; F[TEMP(k)] = F[TEMPOUT(k)];
+}
+@compute @workgroup_size(${WG})
+fn gather2(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (k >= P.n) { return; }
+  let i = U[SORTED(k)];
+  V[POSOUT(k)] = V[PX(i)]; V[VELOUT(k)] = V[DELTA(i)];
+}
+@compute @workgroup_size(${WG})
+fn put2(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (k >= P.n) { return; }
+  V[PX(k)] = V[POSOUT(k)]; V[DELTA(k)] = V[VELOUT(k)];
+}
+@compute @workgroup_size(${WG})
+fn gather3(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (k >= P.n) { return; }
+  V[POSOUT(k)] = V[PREV(U[SORTED(k)])];
+}
+@compute @workgroup_size(${WG})
+fn put3(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (k >= P.n) { return; }
+  V[PREV(k)] = V[POSOUT(k)]; U[SORTED(k)] = k;
+}
+@compute @workgroup_size(${WG})
+fn copyBoth(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i < P.n) { V[VEL(i)] = V[VELOUT(i)]; let t = F[TEMPOUT(i)]; F[TEMP(i)] = t; V[POS(i)].w = t; }
 }
 
 @compute @workgroup_size(${WG})
@@ -491,8 +612,8 @@ fn conduct(@builtin(global_invocation_id) id: vec3u) {
   var weight = 0.0;
   var heat = 0.0;
   let c = cellOf3(p);
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
+  for (var dz = -REACH; dz <= REACH; dz++) {
+    for (var dy = -REACH; dy <= REACH; dy++) {
       let run = rowRun(c, dy, dz);
       for (var k = run.x; k < run.y; k++) {
         let j = U[SORTED(k)];
@@ -516,7 +637,7 @@ fn copyTemp(@builtin(global_invocation_id) id: vec3u) {
 }
 `
 
-export const PHASES = ['drift', 'grid', 'relax', 'kick', 'viscosity', 'conduct']
+export const PHASES = ['drift', 'grid', 'relax', 'kick', 'viscosity', 'conduct'] // conduct: in viscosity's walk now (0 unless split)
 
 // The 2D GPU lamp's defaults (src/ui/settings.js, scale 1) and their 3D counterparts. Gravity,
 // max heat and cooling scale with the container's height as the 2D lamp's do with the window's
@@ -576,11 +697,17 @@ const FIRST_BOOST = 1.5
 // container's own height; a 32 m room then needed Heat 3 to 5 to lift anything where the 24 m one
 // lifted blobs at Heat 1 (the floor's heat per step does not scale), so now every shape and size
 // shares one, 12 m (main.js), and the heat balance is the same in all of them.
-export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_DEFAULTS.floorHeat, refHeight = shape.height, random = Math.random }) {
+// cellDiv: grid cells a radius across. 1 walks 3 x 3 x 3 cells of a radius (27 radius cubed
+// searched for a ball of 4.19); 2 walks 5 x 5 x 5 half radius cells (15.6), 42% fewer candidates,
+// but eight times the cells: measured at 1.2 million particles a step was no faster (148 and 143 ms
+// against 136 for radius cells, both with the merged walk), so 1.
+// reorder: every this many steps the particles are put in cell order (gather1 to put3), 0 never.
+// shuffle: spawn in a random order (a bench of the lava after it has mixed).
+export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_DEFAULTS.floorHeat, refHeight = shape.height, cellDiv = 1, merged = true, reorder = 30, shuffle = false, random = Math.random }) {
   const { width, height, depth } = shape
   const kind = shape.kind
   const capacity = Math.ceil(n / WG) * WG
-  const cell = SIM_DEFAULTS.radius
+  const cell = SIM_DEFAULTS.radius / cellDiv
   const hx = width / 2
   const hz = depth / 2
   const origin = [-hx - 0.5 * cell, -0.5 * cell, -hz - 0.5 * cell]
@@ -589,9 +716,9 @@ export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_D
   const layers = Math.ceil(depth / cell) + 2
   const cells = cols * rows * layers
 
-  const module = device.createShaderModule({ code: SHADER, label: 'lava3d2 sim' })
+  const module = device.createShaderModule({ code: SHADER(cellDiv), label: 'lava3d2 sim' })
   module.getCompilationInfo().then(info => { for (const m of info.messages) if (m.type === 'error') console.error(`sim ${m.lineNum}:${m.linePos} ${m.message}`) })
-  const entries = ['drift', 'clearCells', 'countCells', 'scan', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscosity', 'copyVel', 'conduct', 'copyTemp']
+  const entries = ['drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscosity', 'copyVel', 'conduct', 'copyTemp', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3']
   const layout = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
@@ -610,7 +737,7 @@ export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_D
     world: device.createBuffer({ size: MAX_ELEMENTS * 32 + MAX_TOUCHES * 64 + 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     V: storage(7 * vec4Bytes),
     F: storage(5 * capacity * 4),
-    U: storage((2 * capacity + cells + 1) * 4),
+    U: storage((2 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
     A: storage((cells + 1) * 4)
   }
   const order = ['params', 'world', 'V', 'F', 'U', 'A']
@@ -637,6 +764,12 @@ export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_D
           pos.set([px, py, pz, 0.8 * gravity], 4 * k)
           k++
         }
+      }
+    }
+    if (shuffle) {
+      for (let a = n - 1; a > 0; a--) {
+        const b = Math.floor(random() * (a + 1))
+        for (let c = 0; c < 4; c++) { const t = pos[4 * a + c]; pos[4 * a + c] = pos[4 * b + c]; pos[4 * b + c] = t }
       }
     }
     device.queue.writeBuffer(buffers.V, 0, pos)
@@ -777,12 +910,15 @@ export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_D
     const phase = (name, fn) => { const pass = encoder.beginComputePass(passes(name)); pass.setBindGroup(0, bindGroup); fn(pass); pass.end() }
     const run = (pass, name, count) => { pass.setPipeline(pipes[name]); pass.dispatchWorkgroups(count) }
     phase('drift', p => run(p, 'drift', groups))
-    phase('grid', p => { run(p, 'clearCells', Math.ceil(cells / WG)); run(p, 'countCells', groups); run(p, 'scan', 1); run(p, 'scatter', groups) })
+    phase('grid', p => { run(p, 'clearCells', Math.ceil(cells / 1024)); run(p, 'countCells', groups); run(p, 'scanBlocks', Math.ceil(cells / 1024)); run(p, 'scanSums', 1); run(p, 'scanAdd', Math.ceil(cells / 1024)); run(p, 'scatter', groups); if (reorder > 0 && frame % reorder === 1) for (const g of ['gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3']) run(p, g, groups) })
     const settle = 2 * Math.max(1, Math.round(o.settle || SIM_DEFAULTS.settle))
     phase('relax', p => { for (let k = 0; k < settle; k++) { run(p, 'density', groups); run(p, 'relax', groups); run(p, 'copyPos', groups) } })
     phase('kick', p => run(p, 'kick', groups))
-    phase('viscosity', p => { run(p, 'viscosity', groups); run(p, 'copyVel', groups) })
-    phase('conduct', p => { run(p, 'conduct', groups); run(p, 'copyTemp', groups) })
+    if (merged) phase('viscosity', p => { run(p, 'viscConduct', groups); run(p, 'copyBoth', groups) })
+    else {
+      phase('viscosity', p => { run(p, 'viscosity', groups); run(p, 'copyVel', groups) })
+      phase('conduct', p => { run(p, 'conduct', groups); run(p, 'copyTemp', groups) })
+    }
   }
 
   async function read (section = 0, floats = 4) {
@@ -809,7 +945,7 @@ export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_D
   }
 
   return {
-    n, capacity, shape: shape.id, kind, radius: shape.radius, refHeight, width, height, depth, gravity, elements,
+    n, capacity, cells, cellDiv, merged, reorder, shape: shape.id, kind, radius: shape.radius, refHeight, width, height, depth, gravity, elements,
     posBuf: buffers.V,
     posOffset: 0,
     prevOffset: 6 * vec4Bytes,

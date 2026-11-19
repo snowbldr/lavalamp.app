@@ -43,6 +43,11 @@ const defaults = {
   // the height (metres) gravity, max heat and cooling scale with, the same in every shape and size
   // (it was each container's own height: see sim.js createSim)
   refM: 12,
+  cellDiv: 1, // grid cells a radius across (sim.js createSim); 2 measured no faster
+  reorder: 30, // every this many steps the particles are put in cell order (sim.js gather1 to put3)
+  shuffle: false, // bench only: spawn in a random order, as the lava is once it has mixed
+  merged: true, // viscosity and conduction in one neighbour walk
+  cubeList: true, // the cubes drawn from a list of exposed faces (render.js faces)
   // The pool: Robert, of the 20 m room at 25% lava: "ther'e sjust not enough room for the lava to
   // flow ... the lava is like, probably up to the users waist at the start, then the big globs are
   // like as big as the user, or maybe up to 3 times as big". So the lava is a pool poolDepth deep
@@ -148,7 +153,7 @@ export async function start () {
   function rebuild () {
     if (sim) sim.destroy()
     const n = roomCount()
-    sim = createSim(device, { n, shape: container(), heaters: { count: opts.heaters, size: opts.heaterSize * perMetre(), ground: shapeById(opts.shape).ground }, floorHeat: opts.roomFloorHeat, refHeight: opts.refM * perMetre() })
+    sim = createSim(device, { n, cellDiv: opts.cellDiv, merged: opts.merged, reorder: opts.reorder, shuffle: opts.shuffle, shape: container(), heaters: { count: opts.heaters, size: opts.heaterSize * perMetre(), ground: shapeById(opts.shape).ground }, floorHeat: opts.roomFloorHeat, refHeight: opts.refM * perMetre() })
     sim.scene = opts.shape
     renderer.attach(sim, spacing(), opts.roomDetail)
     due = 0
@@ -557,7 +562,7 @@ export async function start () {
 
   // ---- loop
   const simOpts = () => ({ spots: opts.spots ?? undefined, heat: opts.heat, cooling: opts.cooling, topCool: opts.topCool, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, settle: opts.settle })
-  const viewOpts = () => ({ mode: opts.render, cube: opts.cube, snap: opts.snap, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge })
+  const viewOpts = () => ({ list: opts.cubeList, mode: opts.render, cube: opts.cube, snap: opts.snap, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge })
   let last = performance.now()
   let frame = 0
   let running = true
@@ -638,7 +643,9 @@ export async function start () {
     }
     frame++
     if (frame % 10 === 0) showReadout()
-    if (opts.measure && !measuring && now - lastMeasure > 3000) {
+    // the pieces are counted on a metaball field read back to the page: at 1.2 million particles
+    // (0.1 m) that is an 18 million voxel field splatted and copied out every 3 s, so only to 300k
+    if (opts.measure && sim.n <= 300000 && !measuring && now - lastMeasure > 3000) {
       lastMeasure = now
       measuring = true
       pieces().then(p => { history.push({ t: +(sim.time).toFixed(1), ...p }); if (history.length > 400) history.shift() }).finally(() => { measuring = false })
