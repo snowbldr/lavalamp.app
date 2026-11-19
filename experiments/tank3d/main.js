@@ -70,6 +70,7 @@ const defaults = {
   blob: 1.7,
   iso: 0.5,
   detail: 1.5,
+  beads: 1, // droplets drawn as beads however small (render.js DROP); 0: under four or five particles they vanished
   smooth: 1, // the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
   spec: 0.18,
   rim: 0.25,
@@ -332,6 +333,7 @@ export async function start () {
   slider('Diffuse', 'diffuse', 0, 1, 0.01)
   select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], attachField)
   select('Smooth', 'smooth', [[0, 'off'], [1, 'cubic']])
+  slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more; 0: under four or five particles nothing is drawn')
   heading('Lava')
   slider('Heat', 'heat', 0, 4, 0.05)
   slider('Cooling', 'cooling', 0, 3, 0.05)
@@ -380,6 +382,7 @@ export async function start () {
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads })
   const viewOpts = () => ({ iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
   let last = performance.now()
   let frame = 0
@@ -420,7 +423,7 @@ export async function start () {
     for (let k = 0; k < steps; k++) sim.step(encoder, FRAME, simOpts(), list, k === steps - 1 ? timed : untimed)
     timing.stepsPerFrame = timing.stepsPerFrame * 0.95 + steps * 0.05
     if (draw) {
-      renderer.buildField(encoder, { blob: opts.blob, alpha: Math.min(1, due), gravity: sim.gravity * opts.gravity, theme: theme() }, timed)
+      renderer.buildField(encoder, fieldLook(Math.min(1, due)), timed)
       renderer.drawView(encoder, ctx.getCurrentTexture().createView(), c, viewOpts(), geo, timed)
     }
     const read = canTime && !readBusy
@@ -514,7 +517,7 @@ export async function start () {
       const t0 = performance.now(); device.queue.submit([enc.finish()]); await device.queue.onSubmittedWorkDone()
       return +((performance.now() - t0) / k).toFixed(2)
     }
-    const look = { blob: opts.blob, alpha: 1, gravity: sim.gravity * opts.gravity, theme: theme() }
+    const look = fieldLook()
     const f = renderer.field
     const row = { particles: sim.n, container: geo.describe, field: `${f.rx}x${f.ry}x${f.rz}`, px: `${canvas.width}x${canvas.height}` }
     row.step = await time((e, m, stamped) => { for (let j = 0; j < m; j++) sim.step(e, FRAME, simOpts(), [], stamped && j === m - 1 ? timed : untimed) }, true)
@@ -679,7 +682,7 @@ export async function start () {
     const bpr = Math.ceil(w * 4 / 256) * 256
     const buf = device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
     const enc = device.createCommandEncoder()
-    renderer.buildField(enc, { blob: opts.blob, alpha: 1, gravity: sim.gravity * opts.gravity, theme: theme() })
+    renderer.buildField(enc, fieldLook())
     renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo)
     enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [w, h])
     device.queue.submit([enc.finish()])

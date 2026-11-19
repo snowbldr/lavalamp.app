@@ -19,7 +19,24 @@ struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4
 @group(0) @binding(1) var<storage, read> V: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> racc: array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> prevAt: vec4u;
+@group(0) @binding(4) var<storage, read> F: array<f32>;
 const WR = 1024.0;
+// Droplets. Robert: "when I slice the lava, and rarely on it's own, it creates tiny droplets that don't
+// render, then after they settle into big enough globs they suddenly appear again". A lone particle's
+// field peaks at 0.16, a pair's at 0.29, three at 0.41, so with the iso at 0.5 nothing under four or
+// five particles was drawn. A particle with few neighbours now weighs more: by bead (R.at.w + 1,
+// set so a lone particle's field crosses the iso at the Droplets knob's radius, a bead that many
+// spacings across) at no neighbours, fading as (1 - d / DROP)^2 to nothing at a density d of DROP.
+// At the default of one spacing a pair peaks at 0.68, three at 0.74 to 0.77, four 0.70 to 0.77, nine 0.79, so
+// a bigger piece is never drawn smaller; at 2 spacings a lone bead is rounder up close (at 1 it is a
+// voxel or two, a sliver or a diamond in Peek) but fours then outgrow nines. The sim's density (sum of
+// (1 - r / radius)^2, radius 2.45 spacings) was measured on a sliced lamp: 0.8 for a pair, 1.2 for
+// three, 1.4 for four, 2.3 for nine, and at least 2.45 for every particle in a piece of 200 or more
+// (one in a thousand under 3.2), so blobs are not touched. The max of one particle's kernel was
+// tried first (field = max(sum, single * c)): it showed lone particles but not pairs to fours, and
+// put a bead on every particle of a blob's surface (voxels added outside blobs: 85% of their surface
+// voxels' count).
+const DROP = 2.5;
 fn heatColor(u0: f32) -> vec3f {
   let u = clamp(u0, 0.0, 1.0);
   var a = array<f32, 5>(0.0, R.at.x, R.at.y, R.at.z, 1.0);
@@ -36,6 +53,8 @@ fn heatColor(u0: f32) -> vec3f {
   let p = mix(V[prevAt.x + i], V[i], R.k.z);
   let u = round(p.w * R.k.w * 2047.0) / 2047.0;
   let col = heatColor(u);
+  let dl = max(1.0 - F[prevAt.y + i] / DROP, 0.0);
+  let bead = 1.0 + R.at.w * dl * dl;
   let pr = (p.xyz - R.origin.xyz) / R.origin.w;
   let h = R.k.x;
   let dimsI = vec3i(R.dims.xyz);
@@ -50,7 +69,7 @@ fn heatColor(u0: f32) -> vec3f {
         let q = dot(d, d) * ih2;
         if (q < 1.0) {
           let a = 1.0 - q;
-          let w = a * a * a * WR;
+          let w = a * a * a * WR * bead;
           let kk = u32(x) + R.dims.x * (u32(y) + R.dims.y * u32(z));
           atomicAdd(&racc[kk], u32(w));
           atomicAdd(&racc[Vn + kk], u32(w * col.r));
@@ -409,23 +428,27 @@ export function createRenderer (device, format) {
     const fieldTex = device.createTexture({ dimension: '3d', size: [rx, ry, rz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
     const cx = Math.ceil(rx / 4); const cy = Math.ceil(ry / 4); const cz = Math.ceil(rz / 4)
     const coarseTex = device.createTexture({ dimension: '3d', size: [cx, cy, cz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
-    const splatBG = device.createBindGroup({ layout: splatPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: sim.posBuf } }, { binding: 2, resource: { buffer: racc } }, { binding: 3, resource: { buffer: prevBuf } }] })
+    const splatBG = device.createBindGroup({ layout: splatPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: sim.posBuf } }, { binding: 2, resource: { buffer: racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: sim.densBuf } }] })
     const resolveBG = device.createBindGroup({ layout: resolvePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: racc } }, { binding: 2, resource: fieldTex.createView() }] })
     const coarseBG = device.createBindGroup({ layout: coarsePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: coarseTex.createView() }] })
     const marchBG = device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }] })
     state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, coarseBG, marchBG, owned: [racc, fieldTex, coarseTex] }
-    device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, 0, 0, 0]))
+    device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, 0, 0]))
   }
+  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none)
   function setLook (o) {
     const s = state
     const h = Math.max(1.2, o.blob * s.spacing / s.vox)
     const norm = (s.vox / s.spacing) ** 3 * kernelVolume(h)
+    // a lone particle's field at the bead's radius, after the tent blur: the weight that lifts it to the iso
+    const lone = x => { let t = 0; for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) { const q = ((x + a) ** 2 + b * b + c * c) / (h * h); if (q < 1) t += (2 - Math.abs(a)) * (2 - Math.abs(b)) * (2 - Math.abs(c)) * (1 - q) ** 3 } return t / 64 / norm }
+    const bead = o.beads > 0 ? Math.max(1, o.iso / lone(0.5 * o.beads * s.spacing / s.vox)) : 1
     const rp = new ArrayBuffer(144)
     new Uint32Array(rp, 0, 4).set([s.rx, s.ry, s.rz, s.sim.n])
     const f = new Float32Array(rp, 16)
     const th = o.theme
     const c = k => [th[k].r / 255, th[k].g / 255, th[k].b / 255, 0]
-    f.set([...s.origin, s.vox, h, norm, o.alpha, 1 / (2 * o.gravity), th.heatCoolAt ?? 0.25, th.heatWarmAt ?? 0.5, th.heatHotAt ?? 0.75, 0,
+    f.set([...s.origin, s.vox, h, norm, o.alpha, 1 / (2 * o.gravity), th.heatCoolAt ?? 0.25, th.heatWarmAt ?? 0.5, th.heatHotAt ?? 0.75, bead - 1,
       ...c('heatCold'), ...c('heatCool'), ...c('heatWarm'), ...c('heatHot'), ...c('heatPeak')])
     device.queue.writeBuffer(rpBuf, 0, rp)
   }

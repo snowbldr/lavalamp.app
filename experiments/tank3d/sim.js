@@ -1049,6 +1049,9 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     n, capacity, cells, gravity, elements, chillers, fired, geo, layout, potParticles: homes.filter(h => h >= 0).length, readCounters,
     grid: { lo, hi },
     posBuf: buffers.V, prevOffset: 6 * vec4Bytes,
+    // each particle's density (the density pass's sum of (1 - r / radius)^2 over its neighbours), for
+    // render.js to tell a droplet from a blob
+    densBuf: buffers.F, densOffset: 4 * capacity * 4,
     step, read,
     get time () { return time },
     destroy () { for (const b of Object.values(buffers)) b.destroy() }
