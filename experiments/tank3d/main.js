@@ -330,16 +330,22 @@ export async function start () {
   // background tab), so a measurement keeps running; one frame at a time either way. A timer's frame
   // steps the lava and draws nothing: the canvas's texture is only handed out while the page is
   // composited, and asking for it froze the page.
+  // Robert: "the current version cuases chrome to completely freeze when I load it". The timer used
+  // to race the display every 50 ms even on a visible page, and nothing waited for the GPU: a frame
+  // slower than 50 ms queued more work every tick until Chrome's GPU process locked up. Now the timer
+  // only runs while the page is hidden, and at most two frames of work are in flight.
   let pending = false
+  let inFlight = 0
   function nextFrame () {
     if (pending) return
     pending = true
     const go = (now, timer) => { if (!pending) return; pending = false; tick(now, !timer) }
     requestAnimationFrame(go)
-    setTimeout(() => go(performance.now(), true), 50)
+    if (document.visibilityState === 'hidden') setTimeout(() => go(performance.now(), true), 50)
   }
   function tick (now, draw = true) {
     if (!running) return
+    if (inFlight >= 2) { setTimeout(() => nextFrame(), 4); return }
     const dtMs = Math.min(100, now - last)
     last = now
     timing.cpuFrame = timing.cpuFrame * 0.9 + dtMs * 0.1
@@ -363,6 +369,8 @@ export async function start () {
       encoder.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, PHASES.length * 16)
     }
     device.queue.submit([encoder.finish()])
+    inFlight++
+    device.queue.onSubmittedWorkDone().then(() => { inFlight-- }, () => { inFlight-- })
     if (read) {
       readBusy = true
       const simTimed = steps > 0
