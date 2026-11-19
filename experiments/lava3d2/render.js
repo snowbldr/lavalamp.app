@@ -19,6 +19,8 @@
 // on a light one, and the near wall's edges as the faintest line. No fog, no glass, no tint.
 // Two eyes later are two drawView calls with two cameras (and viewports) after one buildField.
 
+import { SHAPE_WGSL } from './shapes.js'
+
 const SPLAT_WGSL = /* wgsl */`
 struct RP {
   dims: vec4u,       // rx, ry, rz, n
@@ -134,12 +136,14 @@ struct U {
   fwd: vec4f,     // w tan(fov / 2)
   right: vec4f,   // w aspect
   up: vec4f,
-  box: vec4f,     // half width, height, half depth, shape (0 box, 1 sphere)
+  box: vec4f,     // half width, height, half depth, kind (shapes.js)
   field: vec4f,   // origin xyz, voxel size
   dims: vec4f,    // field voxels xyz, iso
   bg: vec4f,      // background colour (0 to 1), w wall shading amount
   look: vec4f,    // specular, rim, diffuse, edge width
+  shape2: vec4f,  // radius, 0, 0, physics height
 }
+${SHAPE_WGSL}
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var fieldT: texture_3d<f32>;
 @group(0) @binding(2) var coarseT: texture_3d<f32>;
@@ -181,6 +185,7 @@ fn container(o: vec3f, d: vec3f) -> Span {
     if (s.t1 == tmax.x) { s.n1 = vec3f(sign(d.x), 0.0, 0.0); } else if (s.t1 == tmax.y) { s.n1 = vec3f(0.0, sign(d.y), 0.0); } else { s.n1 = vec3f(0.0, 0.0, sign(d.z)); }
     return s;
   }
+  if (u.box.w > 1.5) { return traceShape(o, d); }
   let c = vec3f(0.0, u.box.y * 0.5, 0.0);
   let r = u.box.y * 0.5;
   let oc = o - c;
@@ -195,6 +200,58 @@ fn container(o: vec3f, d: vec3f) -> Span {
   s.ok = true;
   s.n0 = normalize(o + d * s.t0 - c);
   s.n1 = normalize(o + d * s.t1 - c);
+  return s;
+}
+
+// The other shapes (cylinder, capsule, lamp, hourglass, dome): sphere traced on shapes.js shSd,
+// in from the bounding box's near side for where the ray enters, back from its far side for where
+// it last leaves (the hourglass is not convex: between the two the ray may pass outside, where
+// the field is empty anyway).
+fn shN(p: vec3f) -> vec3f {
+  let e = 0.002 * u.box.y;
+  let k = vec2f(1.0, -1.0);
+  return normalize(k.xyy * shSd(p + k.xyy * e, u.box, u.shape2) + k.yyx * shSd(p + k.yyx * e, u.box, u.shape2) + k.yxy * shSd(p + k.yxy * e, u.box, u.shape2) + k.xxx * shSd(p + k.xxx * e, u.box, u.shape2));
+}
+fn traceShape(o: vec3f, d: vec3f) -> Span {
+  var s: Span;
+  s.ok = false;
+  let pad = 0.01 * u.box.y;
+  let lo = vec3f(-u.box.x, 0.0, -u.box.z) - pad;
+  let hi = vec3f(u.box.x, u.box.y, u.box.z) + pad;
+  let inv = 1.0 / select(d, vec3f(1e-9), abs(d) < vec3f(1e-9));
+  let ta = (lo - o) * inv;
+  let tb = (hi - o) * inv;
+  let tb0 = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+  let tb1 = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+  if (tb1 < max(tb0, 0.0)) { return s; }
+  let eps = 0.0015 * max(u.box.y, 2.0 * u.box.x);
+  var t = max(tb0, 0.0);
+  if (shSd(o + d * t, u.box, u.shape2) < 0.0 && tb0 < 0.0) {
+    s.t0 = -1.0; // the eye is inside
+  } else {
+    var hit = false;
+    var best = 1e9;
+    for (var k = 0; k < 128; k++) {
+      let v = shSd(o + d * t, u.box, u.shape2);
+      best = min(best, v);
+      if (v < eps) { hit = true; break; }
+      t += v * 0.9;
+      if (t > tb1) { break; }
+    }
+    if (!hit) { return s; }
+    s.t0 = t;
+    s.n0 = shN(o + d * t);
+  }
+  var tt = tb1;
+  for (var k = 0; k < 128; k++) {
+    let v = shSd(o + d * tt, u.box, u.shape2);
+    if (v < eps) { break; }
+    tt -= v * 0.9;
+    if (tt < max(s.t0, 0.0)) { break; }
+  }
+  s.t1 = tt;
+  s.n1 = shN(o + d * tt);
+  s.ok = true;
   return s;
 }
 
@@ -233,8 +290,34 @@ fn wall(p: vec3f, n: vec3f, d: vec3f, far: bool) -> f32 {
       amount = amount * 0.9 + 0.12 + 0.06 * n.y - 0.04 * abs(n.x);
     } else { amount *= 0.45; }
   } else {
+    // curved walls: a soft rim where the wall is seen edge on, and faint rings where a flat floor
+    // or cap meets the side (or round a bowl's widest), so the shape reads as the room's edges do
     let g = 1.0 - abs(dot(n, d));
     amount = pow(g, 3.0) * select(0.5, 1.0, far) + select(0.0, 0.1 + 0.05 * -n.y, far);
+    let k = shKind(u.box);
+    let H = u.box.y;
+    let R = u.shape2.x;
+    let wr = u.look.w * min(H, 2.0 * u.box.x);
+    var ring = 0.0;
+    if (k == 1) { ring = 0.6 * exp(-abs(p.y - H * 0.5) / wr); }
+    else if (k == 3) { ring = 0.6 * (exp(-abs(p.y - R) / wr) + exp(-abs(p.y - (H - R)) / wr)); }
+    else {
+      let rho = length(p.xz);
+      let cap = 0.004 * H;
+      let top = select(1.0, 0.0, k == 6);
+      if (p.y < cap) {
+        var rim = R;
+        if (k == 4 || k == 5) { rim = shRevolve(0.0, u.box, u.shape2).x; }
+        ring = exp(-max(rim - rho, 0.0) / wr);
+      } else if (p.y > H - cap && k != 6) {
+        var rim = R;
+        if (k == 4 || k == 5) { rim = shRevolve(H, u.box, u.shape2).x; }
+        ring = exp(-max(rim - rho, 0.0) / wr);
+      } else {
+        ring = exp(-p.y / wr) + top * exp(-(H - p.y) / wr);
+      }
+    }
+    amount += clamp(ring, 0.0, 1.0) * select(0.45, 0.9, far);
   }
   return clamp(amount, 0.0, 1.0) * u.bg.w;
 }
@@ -352,7 +435,7 @@ fn shadeLava(p: vec3f, d: vec3f, inside: bool, wallN: vec3f) -> vec3f {
 // splat), lit as the metaballs are (in linear light, a face square to the light shows the
 // gradient's colour exactly) with the cube's edges a little darker so each one reads.
 const CUBE_WGSL = /* wgsl */`
-struct U { cam: vec4f, fwd: vec4f, right: vec4f, up: vec4f, box: vec4f, field: vec4f, dims: vec4f, bg: vec4f, look: vec4f }
+struct U { cam: vec4f, fwd: vec4f, right: vec4f, up: vec4f, box: vec4f, field: vec4f, dims: vec4f, bg: vec4f, look: vec4f, shape2: vec4f }
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<uniform> R: RP;
@@ -490,7 +573,7 @@ export function createRenderer (device, format) {
   occupyModule.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render occupy ${x.lineNum}:${x.linePos} ${x.message}`) })
   const occupyPipe = device.createComputePipeline({ layout: 'auto', compute: { module: occupyModule, entryPoint: 'occupy' } })
   const gridBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-  const cubeBufs = [0, 1].map(() => device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
+  const cubeBufs = [0, 1].map(() => device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
   let depth = null
   const depthView = (w, h) => {
     if (!depth || depth.width !== w || depth.height !== h) {
@@ -503,7 +586,7 @@ export function createRenderer (device, format) {
   const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   // One uniform buffer per eye, so two drawView calls in one encoder do not share a camera.
-  const viewBufs = [0, 1].map(() => device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
+  const viewBufs = [0, 1].map(() => device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
   let state = null
 
   // The field over the container's bounding box, voxel = spacing / detail.
@@ -589,14 +672,15 @@ export function createRenderer (device, format) {
     const s = state
     const sim = s.sim
     const c = camera
-    const uf = new Float32Array(36)
+    const uf = new Float32Array(40)
     const cubes = o.mode === 'cubes'
     uf.set([...c.pos, cubes ? 1 : 0, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, 0,
-      sim.width / 2, sim.height, sim.depth / 2, sim.shape === 'sphere' ? 1 : 0,
+      sim.width / 2, sim.height, sim.depth / 2, sim.kind,
       ...s.origin, s.vox,
       s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
-      o.spec, o.rim, o.diffuse, o.edge])
+      o.spec, o.rim, o.diffuse, o.edge,
+      sim.radius, 0, 0, sim.refHeight])
     device.queue.writeBuffer(viewBufs[eye], 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
     const rpass = encoder.beginRenderPass({
@@ -608,7 +692,7 @@ export function createRenderer (device, format) {
     rpass.setPipeline(marchPipe); rpass.setBindGroup(0, s.marchBGs[eye])
     rpass.draw(3)
     if (cubes) {
-      const cf = new Float32Array(36)
+      const cf = new Float32Array(40)
       cf.set(uf)
       cf[23] = o.snap ? s.spacing : s.spacing * (o.cube ?? 1) // field.w: the cube size (on the grid, the block)
       cf[24] = 0.2; cf[25] = 1e6 // dims.x, dims.y: near and far

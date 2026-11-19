@@ -17,19 +17,32 @@
 import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS } from './sim.js'
 import { createRenderer, RENDER_PHASES } from './render.js'
 import { themes, readThemeLink } from './themes.js'
+import { SHAPES, shapeById, containerOf, crossSection, sd as shapeSd, floorY as shapeFloorY } from './shapes.js'
 
 const PHASES = [...SIM_PHASES, ...RENDER_PHASES]
 const FRAME = 1 / 60 // the lamp's step, sim.step(FRAME) in app.js
 
+// Robert, after trying it: "I'm not a huge fan of running through the lava. I do really like the
+// way room looks in orbit mode though . This is how the box and sphere should look I think. We
+// could probably do some more shapes. I also really like the way the lava touch works while
+// walking thouhg, tis' really satisfying to cut the lava in 3d. I would like to be able to do that
+// in orbit mode". His screenshot (checkpoint 258) was the room at Size 24 (1224 x 612 x 1224 sim
+// units, 72,000 particles), Neon, Blocks, in Orbit. So Orbit is the default camera, every shape
+// is that room's recipe from one set of knobs (shapes.js), and the walking cut is in Orbit under
+// the pointer.
 const defaults = {
-  shape: 'room', // room (first person, the count from the room), box or sphere (orbit, the count set)
+  shape: 'room', // shapes.js SHAPES: room, box, sphere, cylinder, lamp, capsule, hourglass, dome
   render: 'cubes', // cubes or metaballs
-  camMode: 'walk', // walk (first person, pointer lock) or orbit
-  // metres across; the room is roomSize x roomSize / 2 x roomSize. 24 m (216,000 particles at 25%
-  // and 0.2 m) was the first ask; measured saturated at 2560 x 1238 a step is 13.8 ms there and a
-  // frame with a step and the cubes 17.2, over a 60 Hz frame; 20 m (125,000) is 8.0 and 9.9, and
-  // 16 m (64,000) 4.2 and 5.1. So 20 m, and the knob goes to 48.
-  roomSize: 32,
+  camMode: 'orbit', // orbit (the main view) or walk (first person, pointer lock)
+  // Measured first, the room alone, saturated at 2560 x 1238: 24 m at 25% lava (216,000 particles)
+  // a step 13.8 ms and a frame with the cubes 17.2; 20 m (125,000) 8.0 and 9.9; 16 m (64,000) 4.2
+  // and 5.1.
+  // The shared recipe. Size: the container's widest span across (the room's width; its height is
+  // half that). 24, as in Robert's screenshot; the 32 m room was the first default.
+  roomSize: 24,
+  // the height (metres) gravity, max heat and cooling scale with, the same in every shape and size
+  // (it was each container's own height: see sim.js createSim)
+  refM: 12,
   // The pool: Robert, of the 20 m room at 25% lava: "ther'e sjust not enough room for the lava to
   // flow ... the lava is like, probably up to the users waist at the start, then the big globs are
   // like as big as the user, or maybe up to 3 times as big". So the lava is a pool poolDepth deep
@@ -37,12 +50,13 @@ const defaults = {
   poolDepth: 1, // metres
   heaters: 6, // hot spots on the floor
   heaterSize: 3, // metres across
-  roomFloorHeat: 0.2, // the floor's idle contact heat in the room (2D: 0.2)
+  roomFloorHeat: 0.2, // the floor's idle contact heat (2D: 0.2)
   fov: 70, // vertical, degrees, walking (Minecraft's 70); orbiting uses 40
   sens: 0.1, // degrees of turn a pixel of mouse movement
   invertY: false,
   spacingM: 0.2, // metres between particles: a fifth of a Minecraft block
-  walkSpeed: 4.3, // m/s, Minecraft's walk
+  walkSpeed: 4.3, // m/s swimming (Minecraft's walk)
+  glide: 0.35, // seconds the swimmer takes to come up to speed or to a stop
   shove: 1, // how much of the player's velocity the lava it moves through takes
   eyeHeight: 1.6,
   cube: 1, // a cube's size over the spacing
@@ -72,7 +86,7 @@ const defaults = {
   // In the room a spacing a voxel: at 2 the 20 m room's field was 208 x 108 x 208 and took 9.5 ms
   // to build, 7.4 to march (24 m: 15.8 and 9.1); at 1 an eighth of the voxels, and the blobs are
   // metres across, many voxels each.
-  roomDetail: 1,
+  roomDetail: 1, // now every shape: they are all room sized
   pixelScale: 1,
   spec: 0.18,
   rim: 0.25,
@@ -125,24 +139,18 @@ export async function start () {
   const spacing = () => SIM_DEFAULTS.radius / SIM_DEFAULTS.spacingRatio
   // sim units a metre: the liquid's own spacing (10.2 units) is spacingM metres
   const perMetre = () => spacing() / opts.spacingM
-  const roomCount = () => Math.round(opts.roomSize ** 2 * opts.poolDepth / opts.spacingM ** 3)
-  function containerSize (n, shape) {
-    if (shape === 'room') { const w = opts.roomSize * perMetre(); return { width: w, height: w / 2, depth: w } }
-    const v = n * spacing() ** 3 / opts.fill
-    const h = Math.cbrt(v / (shape === 'sphere' ? Math.PI / 6 : 0.5625))
-    return shape === 'sphere' ? { width: h, height: h, depth: h } : { width: 0.75 * h, height: h, depth: 0.75 * h }
-  }
+  // The count from the recipe: Pool metres of lava over the shape's widest cross section.
+  const roomCount = (shape = opts.shape) => Math.round(crossSection(shape, opts.roomSize) * opts.poolDepth / opts.spacingM ** 3)
+  const container = (shape = opts.shape) => ({ id: shape, ...containerOf(shape, opts.roomSize * perMetre()) })
   let due = 0
   let stepped = 0
   const history = []
   function rebuild () {
     if (sim) sim.destroy()
-    const n = opts.shape === 'room' ? roomCount() : opts.particles
-    const size = containerSize(n, opts.shape)
-    const room = opts.shape === 'room'
-    sim = createSim(device, { n, shape: opts.shape === 'sphere' ? 'sphere' : 'box', ...size, heaters: room ? { count: opts.heaters, size: opts.heaterSize * perMetre() } : null, floorHeat: room ? opts.roomFloorHeat : SIM_DEFAULTS.floorHeat })
+    const n = roomCount()
+    sim = createSim(device, { n, shape: container(), heaters: { count: opts.heaters, size: opts.heaterSize * perMetre(), ground: shapeById(opts.shape).ground }, floorHeat: opts.roomFloorHeat, refHeight: opts.refM * perMetre() })
     sim.scene = opts.shape
-    renderer.attach(sim, spacing(), opts.shape === 'room' ? opts.roomDetail : opts.detail)
+    renderer.attach(sim, spacing(), opts.roomDetail)
     due = 0
     stepped = 0
     history.length = 0
@@ -175,18 +183,20 @@ export async function start () {
   const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l) }
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
   function frameCam () {
-    if (opts.camMode === 'walk') {
+    if (opts.camMode === 'swim') {
       // standing on the floor in the pool near one wall, looking across the room
       cam.dist = 0.05 * perMetre()
       cam.yaw = 0; cam.pitch = 0.12
-      player.flying = false; player.vel = [0, 0, 0]
-      const eye = [0, 1.62 * perMetre(), sim.depth * 0.42]
+      player.vel = [0, 0, 0]
+      const eye = [0, 1.62 * perMetre(), sim.depth * (opts.shape === 'room' || opts.shape === 'box' ? 0.42 : 0.2)]
       cam.target = add(eye, offsetDir(), -cam.dist)
       return
     }
     cam.yaw = 0.6; cam.pitch = 0.25
     cam.target = [0, sim.height * 0.45, 0]
-    cam.dist = sim.height * 2.35
+    // as the room was framed (2.35 heights off), farther for a tall shape and for a window narrower
+    // than about 4:3 (a portrait window cut the room's sides off)
+    cam.dist = Math.max(sim.height, sim.width * (shapeById(opts.shape).round ? 0.68 : 0.5)) * 2.35 * Math.max(1, 1.3 * canvas.height / canvas.width)
   }
   const offsetDir = () => [Math.cos(cam.pitch) * Math.sin(cam.yaw), Math.sin(cam.pitch), Math.cos(cam.pitch) * Math.cos(cam.yaw)]
   function camera (aspect = canvas.width / canvas.height) {
@@ -195,7 +205,7 @@ export async function start () {
     const fwd = e.map(x => -x)
     const right = norm(cross(fwd, [0, 1, 0]))
     const up = cross(right, fwd)
-    const fov = opts.camMode === 'walk' ? opts.fov * Math.PI / 180 : cam.fov
+    const fov = opts.camMode === 'swim' ? opts.fov * Math.PI / 180 : cam.fov
     return { pos, fwd, right, up, tanHalf: Math.tan(fov / 2), aspect }
   }
   function rayAt (c, x, y) {
@@ -206,7 +216,7 @@ export async function start () {
     return { o: c.pos, d }
   }
   function orbit (dx, dy) {
-    if (opts.camMode === 'walk' || opts.fly) {
+    if (opts.camMode === 'swim' || opts.fly) {
       // look: turn about the eye
       // Mouse right turns right, mouse up looks up, as Minecraft (pitch here is down positive); it
       // was the other way up and 0.29 degrees a pixel (Robert: "the look is inverted on the mouse
@@ -243,35 +253,24 @@ export async function start () {
   addEventListener('keydown', e => {
     if (e.target.closest && e.target.closest('#panel')) return
     keys.add(e.key.toLowerCase())
-    if (e.key === ' ' && opts.camMode === 'walk') e.preventDefault()
+    if (e.key === ' ' && opts.camMode === 'swim') e.preventDefault()
   })
   addEventListener('keyup', e => keys.delete(e.key.toLowerCase()))
   addEventListener('blur', () => keys.clear())
-  // The player, walking: Minecraft's body (0.6 m wide, 1.8 m tall, the eye 1.62 m over the feet),
-  // a walk of walkSpeed m/s along where the camera faces, a jump of 1.25 m (space; 8.9 m/s up
-  // against 32 m/s² of gravity, Minecraft's), held in the room by its floor, walls and ceiling and
-  // by nothing else: the lava does not push the player (Robert wanted the lava pushed by the
-  // player; the controls stay predictable). Flying (F, or space twice quickly): no gravity, space
-  // up, shift down. Orbit: no body; WASD QE move the target.
-  const player = { vel: [0, 0, 0], flying: true, onGround: false, lastSpace: 0, moved: [0, 0, 0] }
-  const GRAVITY = 32
-  const JUMP = Math.sqrt(2 * GRAVITY * 1.25)
+  // The player, swimming. Walking first (Minecraft's walk, gravity, a 1.25 m jump, F to fly);
+  // Robert: "I want walk mode still, but Irealized the issue is that I don't want to be stuck ot he
+  // ground. should be more like swimming in the ocean in minecraft without any bouyuancy for me".
+  // So no gravity and no buoyancy: W swims where the eye looks (up and down too), A and D strafe,
+  // space rises, shift sinks, and the body eases toward that velocity over Glide seconds (a
+  // water-like start and stop), staying where it stops. It swims through the walls (see below);
+  // Minecraft's body (0.6 m wide, 1.8 m tall, the eye 1.62 m over the
+  // feet) is the capsule that pushes the lava; the lava does not push the player. Orbit: no body;
+  // WASD QE move the target.
+  const player = { vel: [0, 0, 0], moved: [0, 0, 0] }
   const EYE = 1.62
-  addEventListener('keydown', e => {
-    if (e.target.closest && e.target.closest('#panel')) return
-    if (opts.camMode !== 'walk' || e.repeat) return
-    const k = e.key.toLowerCase()
-    if (k === 'f') { player.flying = !player.flying; player.vel = [0, 0, 0]; showMode() }
-    if (k === ' ') {
-      const now = performance.now()
-      if (now - player.lastSpace < 300) { player.flying = !player.flying; player.vel = [0, 0, 0]; player.lastSpace = 0; showMode(); return }
-      player.lastSpace = now
-      if (!player.flying && player.onGround) { player.vel[1] = JUMP; player.onGround = false }
-    }
-  })
   function flyKeys (dt) {
     const c = camera()
-    if (opts.camMode !== 'walk') {
+    if (opts.camMode !== 'swim') {
       player.moved = [0, 0, 0]
       if (!keys.size) return
       const speed = sim.height * 0.45 * (keys.has('shift') ? 3 : 1) * dt
@@ -286,32 +285,29 @@ export async function start () {
       return
     }
     const m = perMetre()
-    // horizontal: along the camera's heading, level
-    const ahead = norm([c.fwd[0], 0, c.fwd[2]].map((x, i) => i === 1 ? 0 : x + 1e-9))
-    const side = norm([c.right[0], 0, c.right[2]])
-    let move = [0, 0, 0]
-    if (keys.has('w') || keys.has('arrowup')) move = add(move, ahead)
-    if (keys.has('s') || keys.has('arrowdown')) move = add(move, ahead, -1)
-    if (keys.has('d') || keys.has('arrowright')) move = add(move, side)
-    if (keys.has('a') || keys.has('arrowleft')) move = add(move, side, -1)
-    const hl = Math.hypot(move[0], move[2])
-    const hv = hl > 0 ? [move[0] / hl * opts.walkSpeed, 0, move[2] / hl * opts.walkSpeed] : [0, 0, 0]
-    player.vel[0] = hv[0]; player.vel[2] = hv[2]
-    if (player.flying) {
-      player.vel[1] = (keys.has(' ') || keys.has('e') ? 1 : 0) * opts.walkSpeed - (keys.has('shift') || keys.has('q') ? 1 : 0) * opts.walkSpeed
-    } else {
-      player.vel[1] = Math.max(-78, player.vel[1] - GRAVITY * dt)
-    }
+    let want = [0, 0, 0]
+    if (keys.has('w') || keys.has('arrowup')) want = add(want, c.fwd)
+    if (keys.has('s') || keys.has('arrowdown')) want = add(want, c.fwd, -1)
+    if (keys.has('d') || keys.has('arrowright')) want = add(want, c.right)
+    if (keys.has('a') || keys.has('arrowleft')) want = add(want, c.right, -1)
+    if (keys.has(' ') || keys.has('e')) want = add(want, [0, 1, 0])
+    if (keys.has('shift') || keys.has('q')) want = add(want, [0, -1, 0])
+    const wl = Math.hypot(...want)
+    if (wl > 0) want = want.map(x => x / wl * opts.walkSpeed)
+    const ease = Math.min(1, dt / Math.max(0.02, opts.glide))
+    player.vel = player.vel.map((v, i) => v + (want[i] - v) * ease)
     const eye0 = c.pos
     let eye = add(eye0, player.vel, dt * m)
-    // the room holds the body: feet on the floor, head under the ceiling, 0.3 m off each wall
-    const r = 0.3 * m
-    const feet = eye[1] - EYE * m
-    player.onGround = false
-    if (feet <= 0) { eye[1] = EYE * m; if (player.vel[1] < 0) player.vel[1] = 0; player.onGround = !player.flying }
-    if (eye[1] + 0.18 * m > sim.height) { eye[1] = sim.height - 0.18 * m; if (player.vel[1] > 0) player.vel[1] = 0 }
-    eye[0] = Math.max(-sim.width / 2 + r, Math.min(sim.width / 2 - r, eye[0]))
-    eye[2] = Math.max(-sim.depth / 2 + r, Math.min(sim.depth / 2 - r, eye[2]))
+    // Through the container's walls, floor and ceiling (Robert: "we should not be limited by the
+    // walls and floors and ceiling. instead we should be in a bounding box maybe twice the size so we
+    // can fly out and look at the whole thing"): held only in a box twice the container's size on
+    // each axis, centred on it. Outside the container the body touches no lava.
+    const lo = [-sim.width, -sim.height / 2, -sim.depth]
+    const hi = [sim.width, sim.height * 1.5, sim.depth]
+    for (let i = 0; i < 3; i++) {
+      if (eye[i] < lo[i]) { eye[i] = lo[i]; if (player.vel[i] < 0) player.vel[i] = 0 }
+      if (eye[i] > hi[i]) { eye[i] = hi[i]; if (player.vel[i] > 0) player.vel[i] = 0 }
+    }
     const d = sub(eye, eye0)
     cam.target = add(cam.target, d)
     player.moved = add(player.moved, d)
@@ -319,7 +315,7 @@ export async function start () {
   // The body for the sim: the capsule round the eye, moving as the eye moved since the last step.
   let playerT = 0
   function playerBody (stepDt) {
-    if (opts.camMode !== 'walk' || !(opts.shove > 0)) { player.moved = [0, 0, 0]; return null }
+    if (opts.camMode !== 'swim' || !(opts.shove > 0)) { player.moved = [0, 0, 0]; return null }
     const m = perMetre()
     const eye = camera().pos
     const now = performance.now()
@@ -333,17 +329,16 @@ export async function start () {
     return { a: [eye[0], eye[1] - (EYE - 0.3) * m, eye[2]], b: [eye[0], eye[1] + 0.18 * m - r, eye[2]], radius: r, v: v.map(x => Math.max(-3000, Math.min(3000, x))), shove: opts.shove }
   }
 
-  // ---- pointer: drag orbits (looks in fly mode), right drag or two fingers pan, wheel and pinch
-  // zoom, shift drag pushes the lava under the pointer, alt drag heats it.
+  // ---- pointer. Orbit: drag cuts (push, Walk's hold click: the lava along the ray under the
+  // pointer is pushed out from it, at any depth), right drag (or control drag) heats, option or
+  // middle drag orbits, shift drag pans, the wheel or a pinch zooms; on a trackpad a two finger drag
+  // orbits (shift with it pans). Touch: one finger cuts, two fingers orbit and pinch. Walk: click
+  // to look, hold click pushes, right click heats, at the screen's centre.
   const pointers = new Map()
-  const tool = { mode: null, x: 0, y: 0, plane: null, vel: [0, 0, 0], lastT: 0 }
+  const tool = { mode: null, x: 0, y: 0, vel: [0, 0, 0] }
   let pinch = null
-  function planePoint (c, x, y) {
-    const r = rayAt(c, x, y)
-    const t = dot(sub(cam.target, r.o), c.fwd) / dot(r.d, c.fwd)
-    return add(r.o, r.d, t)
-  }
   canvas.addEventListener('contextmenu', e => e.preventDefault())
+  canvas.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault() }) // no autoscroll
   const locked = () => document.pointerLockElement === canvas
   document.addEventListener('pointerlockchange', () => { lockedAt = performance.now(); document.body.classList.toggle('locked', locked()); if (!locked()) tool.mode = null })
   let lockedAt = 0
@@ -364,11 +359,12 @@ export async function start () {
   document.addEventListener('mouseup', () => { if (locked()) tool.mode = null })
   canvas.addEventListener('pointerdown', e => {
     if (locked()) return
-    if (opts.camMode === 'walk' && e.pointerType === 'mouse' && e.button === 0 && !e.shiftKey && !e.altKey && canvas.requestPointerLock) {
+    const walk = opts.camMode === 'swim'
+    if (walk && e.pointerType === 'mouse' && e.button === 0 && !e.shiftKey && !e.altKey && canvas.requestPointerLock) {
       // Click to look about (Esc lets go); a failed lock leaves drag to look
       try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}) } catch (err) {}
     }
-    canvas.setPointerCapture(e.pointerId)
+    try { canvas.setPointerCapture(e.pointerId) } catch (err) {}
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()]
@@ -376,10 +372,10 @@ export async function start () {
       tool.mode = null
       return
     }
-    tool.mode = e.button === 2 || e.ctrlKey ? 'pan' : e.shiftKey ? 'push' : e.altKey ? 'heat' : 'orbit'
+    if (walk) tool.mode = e.button === 2 || e.ctrlKey ? 'pan' : e.shiftKey ? 'push' : e.altKey ? 'heat' : 'orbit'
+    else if (e.pointerType === 'touch') tool.mode = 'push'
+    else tool.mode = e.button === 1 || e.altKey ? 'orbit' : e.shiftKey ? 'pan' : e.button === 2 || e.ctrlKey ? 'heat' : e.button === 0 ? 'push' : null
     tool.x = e.clientX; tool.y = e.clientY
-    tool.plane = planePoint(camera(), e.clientX, e.clientY)
-    tool.lastT = performance.now()
     tool.vel = [0, 0, 0]
   })
   canvas.addEventListener('pointermove', e => {
@@ -392,7 +388,8 @@ export async function start () {
       const mx = (a.x + b.x) / 2
       const my = (a.y + b.y) / 2
       if (d > 0 && pinch.d > 0) zoom(pinch.d / d)
-      pan(mx - pinch.mx, my - pinch.my)
+      // two fingers: orbit, as a trackpad's two finger drag (walking: pan, as before)
+      if (opts.camMode === 'swim') pan(mx - pinch.mx, my - pinch.my); else orbit(mx - pinch.mx, my - pinch.my)
       pinch = { d, mx, my }
       return
     }
@@ -400,28 +397,34 @@ export async function start () {
     const dy = e.clientY - tool.y
     if (tool.mode === 'orbit') orbit(dx, dy)
     else if (tool.mode === 'pan') pan(dx, dy)
-    else if (tool.mode) {
-      const now = performance.now()
-      const q = planePoint(camera(), e.clientX, e.clientY)
-      const dt = Math.max(1, now - tool.lastT) / 1000
-      tool.vel = tool.vel.map((v, i) => 0.5 * v + 0.5 * (q[i] - tool.plane[i]) / dt)
-      tool.plane = q
-      tool.lastT = now
-    }
+    // push and heat: the ray follows the pointer; as in Walk the tool has no velocity of its own,
+    // the cut is the ray sweeping through the lava
     tool.x = e.clientX; tool.y = e.clientY
   })
   const lift = e => {
     pointers.delete(e.pointerId)
     if (pointers.size < 2) pinch = null
-    if (pointers.size === 0) tool.mode = null
-    else if (pointers.size === 1) { const [q] = [...pointers.values()]; tool.x = q.x; tool.y = q.y; tool.mode = 'orbit' }
+    // from two fingers to one: nothing until the last lifts (no stray cut)
+    if (pointers.size === 0 || pointers.size === 1) tool.mode = null
   }
   canvas.addEventListener('pointerup', lift)
   canvas.addEventListener('pointercancel', lift)
+  // The wheel: a mouse wheel zooms, a trackpad's pinch (the wheel with control) zooms, a trackpad's
+  // two finger drag orbits (with shift, pans). A mouse is told from a trackpad by the gesture's first
+  // event: a mouse notch has wheelDeltaY in whole 120s (or line deltas); a trackpad's is -3 deltaY.
+  let wheelKind = null
+  let wheelT = 0
   canvas.addEventListener('wheel', e => {
     e.preventDefault()
-    // walking, the wheel sets the walk speed (Minecraft's 4.3 m/s to start); orbiting, it zooms
-    if (opts.camMode === 'walk') { opts.walkSpeed = Math.max(0.25, Math.min(60, opts.walkSpeed * Math.exp(-e.deltaY * 0.002))); if (sliders.walkSpeed) { sliders.walkSpeed.r.value = opts.walkSpeed; sliders.walkSpeed.show() } } else zoom(Math.exp(e.deltaY * 0.0012))
+    // walking, the wheel sets the walk speed (Minecraft's 4.3 m/s to start)
+    if (opts.camMode === 'swim') { opts.walkSpeed = Math.max(0.25, Math.min(60, opts.walkSpeed * Math.exp(-e.deltaY * 0.002))); if (sliders.walkSpeed) { sliders.walkSpeed.r.value = opts.walkSpeed; sliders.walkSpeed.show() } return }
+    const now = performance.now()
+    if (now - wheelT > 250) wheelKind = e.deltaMode !== 0 || (e.wheelDeltaY && e.wheelDeltaY % 120 === 0 && !e.deltaX) ? 'mouse' : 'pad'
+    wheelT = now
+    if (e.ctrlKey) zoom(Math.exp(e.deltaY * 0.01))
+    else if (wheelKind === 'mouse') zoom(Math.exp(e.deltaY * 0.0012))
+    else if (e.shiftKey) pan(-e.deltaX, -e.deltaY)
+    else orbit(-e.deltaX, -e.deltaY)
   }, { passive: false })
 
   // ---- panel
@@ -472,10 +475,10 @@ export async function start () {
     show()
     return b
   }
-  select('Scene', 'shape', [['room', 'Room'], ['box', 'Box'], ['sphere', 'Sphere']], () => { setCamMode(opts.shape === 'room' ? 'walk' : 'orbit'); rebuild(); showScene() })
+  const scene = select('Scene', 'shape', SHAPES.map(x => [x.id, x.name]), () => { rebuild(); showScene() })
   select('Render', 'render', [['cubes', 'Cubes'], ['metaballs', 'Metaballs']])
   const roomRows = []
-  roomRows.push(slider('Room size', 'roomSize', 8, 48, 1, rebuild))
+  roomRows.push(slider('Size m', 'roomSize', 8, 48, 1, rebuild))
   roomRows.push(slider('Pool m', 'poolDepth', 0.2, 4, 0.1, rebuild))
   roomRows.push(slider('Heaters', 'heaters', 1, 24, 1, rebuild))
   roomRows.push(slider('Heater m', 'heaterSize', 1, 8, 0.5, rebuild))
@@ -483,15 +486,13 @@ export async function start () {
   const countRow = document.createElement('div')
   countRow.className = 'count'
   panel.append(countRow)
-  const particlesRow = select('Particles', 'particles', [[20000, '20k'], [50000, '50k'], [100000, '100k'], [150000, '150k'], [200000, '200k']], rebuild)
   function showScene () {
-    const room = opts.shape === 'room'
-    for (const r of roomRows) r.style.display = room ? '' : 'none'
-    particlesRow.style.display = room ? 'none' : ''
-    if (detailRow) detailRow.select.value = String(room ? opts.roomDetail : opts.detail)
-    countRow.textContent = room ? `${roomCount().toLocaleString()} particles: ${opts.roomSize} x ${opts.roomSize / 2} x ${opts.roomSize} m, a ${opts.poolDepth} m pool, ${opts.spacingM} m apart` : ''
+    if (detailRow) detailRow.select.value = String(opts.roomDetail)
+    const c = containerOf(opts.shape, opts.roomSize)
+    const m = x => +x.toFixed(1)
+    countRow.textContent = `${roomCount().toLocaleString()} particles: ${m(c.width)} m across, ${m(c.height)} m tall, ${opts.poolDepth} m of pool, ${opts.spacingM} m apart`
   }
-  select('Theme', 'theme', themeList.map(t => [t.name, t.name]), applyBg)
+  const themeRow = select('Theme', 'theme', themeList.map(t => [t.name, t.name]), applyBg)
   slider('Heat', 'heat', 0, 6, 0.05)
   slider('Cooling', 'cooling', 0, 3, 0.05)
   slider('Top cool', 'topCool', 0, 4, 0.1)
@@ -500,25 +501,33 @@ export async function start () {
   slider('Inertia', 'wobble', 0, 2, 0.01)
   slider('Blob size', 'blob', 1, 3, 0.05)
   slider('Speed', 'pace', 0, 2, 0.05)
-  slider('Walk m/s', 'walkSpeed', 0.25, 30, 0.05)
+  slider('Swim m/s', 'walkSpeed', 0.25, 30, 0.05)
+  slider('Glide s', 'glide', 0.02, 2, 0.01)
   slider('Shove', 'shove', 0, 3, 0.05)
   slider('FOV', 'fov', 40, 110, 1)
   slider('Look', 'sens', 0.02, 0.5, 0.01)
   // the metaball field's voxels a spacing: one knob, read as roomDetail in the room
-  const detailRow = select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine'], [3, 'finest']], () => { if (opts.shape === 'room') opts.roomDetail = opts.detail; renderer.attach(sim, spacing(), opts.shape === 'room' ? opts.roomDetail : opts.detail) })
+  const detailRow = select('Detail', 'roomDetail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine'], [3, 'finest']], () => renderer.attach(sim, spacing(), opts.roomDetail))
   select('Pixels', 'pixelScale', [[0.5, '0.5x'], [0.75, '0.75x'], [1, '1x'], [devicePixelRatio, devicePixelRatio + 'x']], resize)
   const buttons = document.createElement('div')
   buttons.className = 'modes'
   const flyB = document.createElement('button')
-  function showMode () { flyB.textContent = opts.camMode === 'walk' ? (player.flying ? 'Fly' : 'Walk') : 'Orbit' }
+  const help = document.querySelector('#help')
+  function showMode () {
+    flyB.textContent = opts.camMode === 'swim' ? 'Swim' : 'Orbit'
+    canvas.style.cursor = opts.camMode === 'swim' ? 'grab' : 'crosshair'
+    help.textContent = opts.camMode === 'swim'
+      ? 'Swim: click to look (Esc lets go), hold click: push, right click: heat, W where you look, A D strafe, space up, shift down, wheel: swim speed'
+      : 'Drag: cut the lava, right drag: heat, option or middle drag: orbit, shift drag: pan, wheel or pinch: zoom, trackpad two fingers: orbit. Touch: one finger cuts, two orbit and pinch'
+  }
   function setCamMode (mode) {
     opts.camMode = mode
     showMode()
-    flyB.className = mode === 'walk' ? 'on' : ''
-    if (mode !== 'walk' && document.pointerLockElement) document.exitPointerLock()
+    flyB.className = mode === 'swim' ? 'on' : ''
+    if (mode !== 'swim' && document.pointerLockElement) document.exitPointerLock()
   }
-  flyB.title = 'Walk (first person: click to look, WASD, space and shift) or orbit'
-  flyB.addEventListener('click', () => { setCamMode(opts.camMode === 'walk' ? 'orbit' : 'walk'); frameCam() })
+  flyB.title = 'Orbit, or swim (first person: click to look, WASD, space and shift)'
+  flyB.addEventListener('click', () => { setCamMode(opts.camMode === 'swim' ? 'orbit' : 'swim'); frameCam() })
   setCamMode(opts.camMode)
   const pauseB = toggle('Pause', 'paused')
   const snapB = toggle('Grid', 'snap')
@@ -557,7 +566,9 @@ export async function start () {
   function touches (c) {
     if (!tool.mode || tool.mode === 'orbit' || tool.mode === 'pan') return []
     const r = rayAt(c, tool.x, tool.y)
-    const t = { o: r.o, d: r.d, v: tool.vel.map(v => Math.max(-2000, Math.min(2000, v))), radius: sim.height * 0.06, mode: tool.mode === 'push' ? 1 : 2, strength: 1 }
+    // the radius Walk's cut had in Robert's 24 m room (0.06 of its 12 m height, 0.72 m), the same in
+    // every shape and camera
+    const t = { o: r.o, d: r.d, v: tool.vel.map(v => Math.max(-2000, Math.min(2000, v))), radius: sim.refHeight * 0.06, mode: tool.mode === 'push' ? 1 : 2, strength: 1 }
     tool.vel = tool.vel.map(v => v * 0.6)
     return [t]
   }
@@ -649,7 +660,7 @@ export async function start () {
     } else lines.push('no timestamp queries on this adapter')
     if (h) lines.push(`pieces ${h.pieces} (${h.free} free of the floor), largest ${h.largest}, of 1% or more ${h.big}`)
     const eye = camera().pos
-    const inside = sim.shape === 'sphere' ? Math.hypot(eye[0], eye[1] - sim.height / 2, eye[2]) < sim.height / 2 : Math.abs(eye[0]) < sim.width / 2 && Math.abs(eye[2]) < sim.depth / 2 && eye[1] > 0 && eye[1] < sim.height
+    const inside = shapeSd(container(sim.scene), ...eye) < 0
     if (inside) lines.push('eye inside the container')
     readout.textContent = lines.join('\n')
   }
@@ -679,11 +690,8 @@ export async function start () {
     const out = []
     const plane = rx * ry
     const originY = -2 * spacing()
-    const floorAt = (x, z) => {
-      if (sim.shape !== 'sphere') return 0
-      const r = sim.height / 2
-      return r - Math.sqrt(Math.max(0, r * r - x * x - z * z))
-    }
+    const box = container(sim.scene)
+    const floorAt = (x, z) => shapeFloorY(box, x, z)
     let id = 0
     for (let k0 = 0; k0 < density.length; k0++) {
       if (label[k0] || density[k0] < iso) continue
@@ -820,12 +828,12 @@ export async function start () {
   // the GPU ran them: readbacks fell to 2 a second and the tab was lost once.) The step's phases
   // are the timestamps of the last of the k steps, taken while busy. Warmed up first: warm lava
   // seconds at full speed, so the lava is moving.
-  async function benchPasses (counts = [20000, 50000, 100000], { k = 20, warm = 20, shape = opts.shape } = {}) {
+  async function benchPasses (shapes = [opts.shape], { k = 20, warm = 20 } = {}) {
     const out = []
     const keepShape = opts.shape
-    opts.shape = shape
-    for (const n of counts) {
-      opts.particles = n
+    for (const shape of shapes) {
+      opts.shape = shape
+      const n = roomCount()
       rebuild()
       const keepPace = opts.pace
       opts.pace = 3
@@ -854,9 +862,11 @@ export async function start () {
         readBuf.unmap()
       }
       row.field = await time((e, m) => { for (let j = 0; j < m; j++) renderer.buildField(e, fieldOpts) })
-      row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, target(), c, viewOpts(), { size: [canvas.width, canvas.height] }) })
-      // a frame at the lamp's pace at 60 Hz: pace steps, one field, one view
+      row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, target(), c, { ...viewOpts(), mode: 'metaballs' }, { size: [canvas.width, canvas.height] }) })
+      row.cubes = await time((e, m) => { for (let j = 0; j < m; j++) { renderer.buildCubes(e, fieldOpts); renderer.drawView(e, target(), c, { ...viewOpts(), mode: 'cubes' }, { size: [canvas.width, canvas.height] }) } })
+      // a frame at the lamp's pace at 60 Hz: pace steps and one view (metaballs: field and march)
       row.frameAtPace = +(row.step * opts.pace + row.field + row.march).toFixed(2)
+      row.frameAtPaceCubes = +(row.step * opts.pace + row.cubes).toFixed(2)
       opts.offscreen = keepOff
       out.push(row)
       running = true
@@ -872,7 +882,8 @@ export async function start () {
     get sim () { return sim },
     camera,
     zoom,
-    setTheme (name) { opts.theme = name; applyBg(); const s = panel.querySelectorAll('select')[2]; if (s) s.value = name },
+    setTheme (name) { opts.theme = name; applyBg(); themeRow.select.value = name },
+    setShape (id) { opts.shape = id; scene.select.value = id; rebuild(); showScene() },
     stop () { running = false },
     resume () { if (!running) { running = true; last = performance.now(); requestAnimationFrame(tick) } }
   }

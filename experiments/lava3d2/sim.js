@@ -42,6 +42,8 @@
 //   - fingers are rays: a touch is the camera ray under the pointer, its weight by the distance
 //     from the ray.
 
+import { SHAPE_WGSL, sd as shapeSd } from './shapes.js'
+
 const WG = 64
 const MAX_ELEMENTS = 32
 const MAX_TOUCHES = 4
@@ -50,7 +52,7 @@ const SHADER = /* wgsl */`
 struct Params {
   n: u32, cols: u32, rows: u32, layers: u32,
   origin: vec4f,      // xyz grid origin, w cell size
-  box: vec4f,         // half width, height, half depth, shape (0 box, 1 sphere)
+  box: vec4f,         // half width, height, half depth, kind (shapes.js: 0 box, 1 sphere, 2 cylinder ...)
   radius: f32, dt: f32, stiffness: f32, near: f32,
   rest: f32, maxTemp: f32, gravity: f32, size: f32,
   conduction: f32, wobble: f32, kick: f32, cap: f32,
@@ -59,6 +61,7 @@ struct Params {
   frame: u32, elements: u32, touches: u32, cells: u32,
   progress: f32, floorHeat: f32, floorGlow: f32, heat: f32,
   kickBelow: f32, fingerOverride: f32, capacity: u32, pad1: u32,
+  shape2: vec4f,      // radius, 0, 0, the physics height (gravity, heat and cooling scale with it)
 }
 struct Element { x: f32, z: f32, radius: f32, half: f32, heat: f32, glow: f32, pad0: f32, pad1: f32 }
 struct Touch { o: vec4f, d: vec4f, v: vec4f, mode: u32, strength: f32, heat: f32, pad: f32 }
@@ -76,6 +79,7 @@ struct World { el: array<Element, ${MAX_ELEMENTS}>, t: array<Touch, ${MAX_TOUCHE
 @group(0) @binding(4) var<storage, read_write> U: array<u32>;
 @group(0) @binding(5) var<storage, read_write> A: array<atomic<u32>>;
 
+${SHAPE_WGSL}
 fn POS(i: u32) -> u32 { return i; }
 fn POSOUT(i: u32) -> u32 { return P.capacity + i; }
 fn VEL(i: u32) -> u32 { return 2u * P.capacity + i; }
@@ -141,32 +145,33 @@ fn contain(pIn: vec3f) -> vec3f {
   }
   if (P.box.w < 0.5) {
     p = clamp(p, vec3f(-P.box.x, 0.0, -P.box.z), vec3f(P.box.x, P.box.y, P.box.z));
-  } else {
+  } else if (P.box.w < 1.5) {
     let c = sphereC();
     let r = P.box.y * 0.5;
     let d = p - c;
     let l = length(d);
     if (l > r) { p = c + d * (r / l); }
+  } else {
+    p = shContain(p, P.box, P.shape2);
   }
   return p;
 }
 // Height of the floor under (x, z): the box's flat floor, the sphere's bowl.
 fn floorY(x: f32, z: f32) -> f32 {
   if (P.box.w < 0.5) { return 0.0; }
-  let r = P.box.y * 0.5;
-  return r - sqrt(max(0.0, r * r - x * x - z * z));
+  return shFloorY(x, z, P.box, P.shape2);
 }
 // The outward normal of the wall p is on, and how far it is from it (for the kick's wall rule).
 fn wallGap(p: vec3f) -> f32 {
   if (P.box.w < 0.5) { return min(P.box.x - abs(p.x), P.box.z - abs(p.z)); } // the side walls, as 2D's
-  return P.box.y * 0.5 - length(p - sphereC());
+  return shWall(p, P.box, P.shape2).w;
 }
 fn wallNormal(p: vec3f) -> vec3f {
   if (P.box.w < 0.5) {
     if (P.box.x - abs(p.x) < P.box.z - abs(p.z)) { return vec3f(sign(p.x), 0.0, 0.0); }
     return vec3f(0.0, 0.0, sign(p.z));
   }
-  return normalize(p - sphereC());
+  return shWall(p, P.box, P.shape2).xyz;
 }
 
 // simulation.js powerAt: the floor's contact heat under (x, z), warming up as a front from the
@@ -199,7 +204,7 @@ fn drift(@builtin(global_invocation_id) id: vec3u) {
   // Top cool (not in the 2D lamp, 0 off): extra cooling in the top tenth, rising to the ceiling.
   if (P.topCool > 0.0 && t > 0.0) { t -= P.topCool * P.cooling * 1.5 * smoothstep(0.9, 1.0, p.y / P.box.y); }
   let fromFloor = p.y - floorY(p.x, p.z);
-  if (p.y < P.box.y * 0.2 && t < P.maxTemp) {
+  if (fromFloor < P.shape2.w * 0.2 && t < P.maxTemp) {
     let d = max(1.0, abs(fromFloor));
     let inc = skewedNormal(i, 3u, 0.0, 5.0, 1.0) / d * heaterPower(p.x, p.z) * P.heat;
     t += inc;
@@ -566,7 +571,14 @@ const FIRST_BOOST = 1.5
 // heaters (the room): { count, size } in sim units, a few round hot spots spread over the floor
 // instead of the 2D lamp's grid of elements, each lit on its own clock; floorHeat: the floor's idle
 // contact heat, 0.2 as tuned in 2D, 0 in the room so the heat is only where the heaters are.
-export function createSim (device, { n, shape, width, height, depth, heaters = null, floorHeat = SIM_DEFAULTS.floorHeat, random = Math.random }) {
+// shape: { kind, width, height, depth, radius } (shapes.js containerOf); refHeight: the height
+// gravity, max heat and cooling scale with (as the 2D lamp's scale with the window's). It was the
+// container's own height; a 32 m room then needed Heat 3 to 5 to lift anything where the 24 m one
+// lifted blobs at Heat 1 (the floor's heat per step does not scale), so now every shape and size
+// shares one, 12 m (main.js), and the heat balance is the same in all of them.
+export function createSim (device, { n, shape, heaters = null, floorHeat = SIM_DEFAULTS.floorHeat, refHeight = shape.height, random = Math.random }) {
+  const { width, height, depth } = shape
+  const kind = shape.kind
   const capacity = Math.ceil(n / WG) * WG
   const cell = SIM_DEFAULTS.radius
   const hx = width / 2
@@ -607,24 +619,21 @@ export function createSim (device, { n, shape, width, height, depth, heaters = n
   // The lava arrives as a warm slab on the floor, at 0.8 gravity, as the 2D lamp spawns it: a
   // jittered cubic lattice at the spacing the liquid settles to, filling up from the floor.
   const spacing0 = SIM_DEFAULTS.radius / SIM_DEFAULTS.spacingRatio
-  const gravity = SIM_DEFAULTS.gravityPer900 * height / 900
+  const gravity = SIM_DEFAULTS.gravityPer900 * refHeight / 900
   {
     const pos = new Float32Array(capacity * 4)
     const per = Math.floor(width / spacing0)
     const perZ = Math.floor(depth / spacing0)
     let k = 0
-    for (let y = 0; k < n; y++) {
+    // filling up from the lowest point, the lattice points inside the container
+    const layersMax = Math.floor(height / spacing0)
+    for (let y = 0; k < n && y < layersMax; y++) {
       for (let z = 0; z < perZ && k < n; z++) {
         for (let x = 0; x < per && k < n; x++) {
           const px = -hx + (x + 0.5) * spacing0 + (random() - 0.5) * 0.2 * spacing0
           const pz = -hz + (z + 0.5) * spacing0 + (random() - 0.5) * 0.2 * spacing0
-          let py = (y + 0.5) * spacing0 + (random() - 0.5) * 0.2 * spacing0
-          if (shape === 'sphere') {
-            const R = height / 2
-            const rr = px * px + pz * pz
-            if (rr > R * R * 0.98) continue
-            py += R - Math.sqrt(R * R - rr)
-          }
+          const py = (y + 0.5) * spacing0 + (random() - 0.5) * 0.2 * spacing0
+          if (kind !== 0 && shapeSd(shape, px, py, pz) > -0.3 * spacing0) continue
           pos.set([px, py, pz, 0.8 * gravity], 4 * k)
           k++
         }
@@ -647,9 +656,12 @@ export function createSim (device, { n, shape, width, height, depth, heaters = n
     const half = heaters.size / 2
     for (let k = 0; k < heaters.count; k++) {
       let best = null
+      // round floors: a disc of heaters.ground of the radius, the heater inside it
+      const disc = Math.max(0.1 * shape.radius, (heaters.ground ?? 1) * shape.radius - half)
       for (let t = 0; t < 30; t++) {
-        const x = (random() - 0.5) * (width - 2 * half)
-        const z = (random() - 0.5) * (depth - 2 * half)
+        let x = (random() - 0.5) * (width - 2 * half)
+        let z = (random() - 0.5) * (depth - 2 * half)
+        if (kind !== 0) { const a = random() * 2 * Math.PI; const r = disc * Math.sqrt(random()); x = r * Math.cos(a); z = r * Math.sin(a) }
         const dmin = elements.reduce((m, e) => Math.min(m, Math.hypot(e.x - x, e.z - z)), Infinity)
         if (!best || dmin > best.d) best = { x, z, d: dmin }
       }
@@ -665,7 +677,7 @@ export function createSim (device, { n, shape, width, height, depth, heaters = n
         const fz = (b + 0.5 + (random() - 0.5) * 0.8) / nz
         const x = (fx - 0.5) * width
         const z = (fz - 0.5) * depth
-        if (shape === 'sphere' && Math.hypot(x, z) > height * 0.4) continue
+        if (kind === 1 && Math.hypot(x, z) > height * 0.4) continue
         const fr = ELEMENT_RADIUS[0] + (ELEMENT_RADIUS[1] - ELEMENT_RADIUS[0]) * Math.pow(random(), ELEMENT_SIZE_SKEW)
         const d = Math.hypot(fx - 0.5, fz - 0.5) / SPOT_SPREAD
         const weight = (0.25 + 0.75 * Math.exp(-d * d / 2)) * ELEMENT_RADIUS[0] / fr
@@ -727,18 +739,19 @@ export function createSim (device, { n, shape, width, height, depth, heaters = n
   let player = null // { a, b, radius, v, shove } in sim units, or null
   function writeParams (dt, o, touches) {
     const d = SIM_DEFAULTS
-    const g = d.gravityPer900 * height / 900 * o.gravity
+    const g = d.gravityPer900 * refHeight / 900 * o.gravity
     pu[0] = n; pu[1] = cols; pu[2] = rows; pu[3] = layers
     pf.set([...origin, cell], 4)
-    pf.set([hx, height, hz, shape === 'sphere' ? 1 : 0], 8)
+    pf.set([hx, height, hz, kind], 8)
     pf[12] = d.radius; pf[13] = dt; pf[14] = d.pull / d.rest; pf[15] = d.pull * d.nearScale * o.near
-    pf[16] = d.rest; pf[17] = d.maxTempPer900 * height / 900 * o.gravity; pf[18] = g; pf[19] = d.size
+    pf[16] = d.rest; pf[17] = d.maxTempPer900 * refHeight / 900 * o.gravity; pf[18] = g; pf[19] = d.size
     pf[20] = o.conduction; pf[21] = o.wobble; pf[22] = o.kick * Math.min(1, time); pf[23] = d.cap
     pf[24] = o.viscosity; pf[25] = d.reach; pf[26] = d.share; pf[27] = d.jacobi
-    pf[28] = d.damp; pf[29] = d.liftCap; pf[30] = height / 1000 * o.cooling; pf[31] = o.topCool
+    pf[28] = d.damp; pf[29] = d.liftCap; pf[30] = refHeight / 1000 * o.cooling; pf[31] = o.topCool
     pu[32] = frame; pu[33] = elements.length; pu[34] = Math.min(MAX_TOUCHES, touches.length); pu[35] = cells
     pf[36] = Math.min(1, heaterTime / 2); pf[37] = floorHeat; pf[38] = d.floorGlow; pf[39] = o.heat
     pf[40] = d.kickBelow; pf[41] = d.fingerOverride; pu[42] = capacity; pu[43] = 0
+    pf.set([shape.radius, 0, 0, refHeight], 44)
     device.queue.writeBuffer(buffers.params, 0, pdata)
     elements.slice(0, MAX_ELEMENTS).forEach((el, k) => wf.set([el.x, el.z, el.radius, el.half, el.heat, el.glow, 0, 0], k * 8))
     touches.slice(0, MAX_TOUCHES).forEach((t, k) => {
@@ -796,7 +809,7 @@ export function createSim (device, { n, shape, width, height, depth, heaters = n
   }
 
   return {
-    n, capacity, shape, width, height, depth, gravity, elements,
+    n, capacity, shape: shape.id, kind, radius: shape.radius, refHeight, width, height, depth, gravity, elements,
     posBuf: buffers.V,
     posOffset: 0,
     prevOffset: 6 * vec4Bytes,
