@@ -142,6 +142,8 @@ const defaults = {
   // Debug view (render.js DEBUG_WGSL): work counters drawn in place of the lava (off: the plain
   // pipelines, nothing counted)
   debug: 'off',
+  // Sparse field (render.js BRICKS_WGSL): the field's passes skip the 4 voxel bricks nothing was splatted near; the same field to the bit
+  sparse: true,
   paused: false
 }
 // The Debug view's choices: the number render.js takes, the panel's name, and the legend
@@ -409,6 +411,10 @@ export async function start () {
   autoRow.append(toggle('Auto quality', 'auto', () => autoOn(), 'Hold Target fps: Resolution down first, then Detail, then Grain (a Grain change starts the lava again, so it is rare); up again when there is room. Moving Resolution, Detail or Grain by hand turns it off'),
     toggle('Profile', 'profile', () => { showMode(); showProfile() }, 'GPU time for every pass by name (WebGPU timestamps), the sim per step and the draw per frame, and the CPU side\'s encode and submit, mean, median and least over 120 frames (?profile=1; also window.tank3d.profile()). Off, nothing is timed but one frame in four, by pass, for Auto quality'))
   panel.append(autoRow)
+  const drawRow = document.createElement('div')
+  drawRow.className = 'modes'
+  drawRow.append(toggle('Sparse field', 'sparse', null, 'The field built only near the lava: the splat marks the 4 voxel bricks it writes, and the resolve, the coarse max and the halving skip the rest (85% of the volume is empty water), the accumulation cleared only where it was written. The same field to the bit (?sparse=0 the old way, for A/B)'))
+  panel.append(drawRow)
   select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
   select('Debug view', 'debug', Object.entries(DEBUG_VIEWS).map(([k, v]) => [k, v[1]]), () => showDebug())
   controls.debug.row.title = 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat or band): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles. Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()'
@@ -508,7 +514,7 @@ export async function start () {
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
-  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip' })
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
   let last = performance.now()

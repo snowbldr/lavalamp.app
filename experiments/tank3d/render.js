@@ -36,7 +36,7 @@ import { computePhase } from './profile.js'
 // Debug view (DEBUG_NOTE below): the splat's debug build also counts each voxel's writes (dcnt) and, for
 // the band view, colours each particle by its class instead of its heat; the plain build is the text it
 // always was (the debug lines are left out of the string, not branched past).
-const splatWGSL = debug => /* wgsl */`
+const splatWGSL = (debug, sparse = debug) => /* wgsl */`
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read> V: array<vec4f>;
@@ -46,6 +46,7 @@ struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4
 ${debug ? `@group(0) @binding(5) var<storage, read_write> dcnt: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> GF: array<f32>;
 @group(0) @binding(7) var<uniform> dsp: vec4u; // x: view (5 band), y: the bulk flags' offset in GF, z: FLIP N RELAX on` : ''}
+${sparse ? '@group(0) @binding(8) var<storage, read_write> bricks: array<u32>; // Sparse field: the 4 voxel bricks this frame wrote into' : ''}
 const WR = 1024.0;
 // Droplets. Robert: "when I slice the lava, and rarely on it's own, it creates tiny droplets that don't
 // render, then after they settle into big enough globs they suddenly appear again". A lone particle's
@@ -96,6 +97,12 @@ fn heatColor(u0: f32) -> vec3f {
   let hi = min(vec3i(floor(pr - 0.5 + h)), dimsI - vec3i(1));
   let Vn = R.dims.x * R.dims.y * R.dims.z;
   let ih2 = 1.0 / (h * h);
+  ${sparse ? `if (all(lo <= hi)) {
+    let bd = (dimsI + 3) / 4;
+    for (var bz = lo.z / 4; bz <= hi.z / 4; bz++) { for (var by = lo.y / 4; by <= hi.y / 4; by++) { for (var bx = lo.x / 4; bx <= hi.x / 4; bx++) {
+      bricks[u32(bx + bd.x * (by + bd.y * bz))] = 1u;
+    } } }
+  }` : ''}
   for (var z = lo.z; z <= hi.z; z++) {
     for (var y = lo.y; y <= hi.y; y++) {
       for (var x = lo.x; x <= hi.x; x++) {
@@ -116,14 +123,60 @@ fn heatColor(u0: f32) -> vec3f {
   }
 }
 `
-const RESOLVE_WGSL = /* wgsl */`
+// Sparse field. The Debug view's first numbers: 85% of the field's voxels are never written (the tank
+// is mostly empty water), yet the resolve read 108 values for each of them, and the coarse max and the
+// halving went over them too, every frame. Now the splat also marks each 4 voxel brick it writes into
+// (a few plain stores a particle), and those passes do nothing where no marked brick is near: there the
+// result is exactly 0 (nothing was added), so the field is the same to the bit. Where it was 0 last
+// frame too (last frame's marks, kept in a second buffer, swapped each frame) the texture already holds
+// the 0 and is not even written. The accumulation buffer was cleared whole every frame (16 bytes a
+// voxel); now only its marked bricks are, after the resolve (CLEAR_WGSL). A frame after the field was
+// made, or drawn the old way, writes and clears everything once (force), so nothing stale survives.
+// ?sparse=0 is the old way.
+const BRICKS_WGSL = /* wgsl */`
+@group(0) @binding(8) var<storage, read> bricksC: array<u32>;
+@group(0) @binding(9) var<storage, read> bricksP: array<u32>;
+@group(0) @binding(10) var<uniform> force: vec4u;
+// any brick holding a voxel in vlo..vhi (clamped to the field fd) marked this frame (prev false) or last
+fn marked(vlo: vec3i, vhi: vec3i, fd: vec3i, prev: bool) -> bool {
+  if (prev && force.x == 1u) { return true; }
+  let bd = (fd + 3) / 4;
+  let lo = max(vlo, vec3i(0)) / 4;
+  let hi = min(vhi, fd - 1) / 4;
+  for (var z = lo.z; z <= hi.z; z++) { for (var y = lo.y; y <= hi.y; y++) { for (var x = lo.x; x <= hi.x; x++) {
+    let k = u32(x + bd.x * (y + bd.y * z));
+    if (prev) { if (bricksP[k] != 0u) { return true; } } else { if (bricksC[k] != 0u) { return true; } }
+  } } }
+  return false;
+}
+`
+const CLEAR_WGSL = /* wgsl */`
+struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
+@group(0) @binding(0) var<uniform> R: RP;
+@group(0) @binding(1) var<storage, read_write> racc: array<u32>;
+@group(0) @binding(8) var<storage, read> bricksC: array<u32>;
+@compute @workgroup_size(4, 4, 4) fn clearBricks(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) b: vec3u) {
+  let bd = (R.dims.xyz + 3u) / 4u;
+  if (bricksC[b.x + bd.x * (b.y + bd.y * b.z)] == 0u || any(id >= R.dims.xyz)) { return; }
+  let Vn = R.dims.x * R.dims.y * R.dims.z;
+  let kk = id.x + R.dims.x * (id.y + R.dims.y * id.z);
+  racc[kk] = 0u; racc[Vn + kk] = 0u; racc[2u * Vn + kk] = 0u; racc[3u * Vn + kk] = 0u;
+}
+`
+const resolveWGSL = sparse => /* wgsl */`
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read> racc: array<u32>;
 @group(0) @binding(2) var field: texture_storage_3d<rgba16float, write>;
 const WR = 1024.0;
+${sparse ? BRICKS_WGSL : ''}
 @compute @workgroup_size(4, 4, 4) fn resolve(@builtin(global_invocation_id) id: vec3u) {
   if (any(id >= R.dims.xyz)) { return; }
+  ${sparse ? `{
+    let fd = vec3i(R.dims.xyz);
+    let v = vec3i(id);
+    if (!marked(v - 1, v + 1, fd, false)) { if (marked(v - 1, v + 1, fd, true)) { textureStore(field, id, vec4f(0.0)); } return; }
+  }` : ''}
   let Vn = R.dims.x * R.dims.y * R.dims.z;
   var s = vec4f(0.0);
   for (var dz = -1; dz <= 1; dz++) {
@@ -142,7 +195,8 @@ const WR = 1024.0;
 `
 const MAX_BLUR = 12
 // The field averaged 2 by 2 by 2 into the half resolution grid the blur runs on.
-const HALF_WGSL = /* wgsl */`
+const halfWGSL = sparse => /* wgsl */`
+${sparse ? BRICKS_WGSL : ''}
 @group(0) @binding(0) var src: texture_3d<f32>;
 @group(0) @binding(1) var dst: texture_storage_3d<rgba16float, write>;
 @compute @workgroup_size(4, 4, 4) fn half(@builtin(global_invocation_id) id: vec3u) {
@@ -150,6 +204,7 @@ const HALF_WGSL = /* wgsl */`
   let p = vec3i(id);
   if (any(p >= hd)) { return; }
   let fd = vec3i(textureDimensions(src));
+  ${sparse ? 'if (!marked(2 * p - 1, 2 * p + 2, fd, false)) { textureStore(dst, p, vec4f(0.0)); return; } // always stored: the blur writes this texture too' : ''}
   var t = vec4f(0.0);
   for (var k = 0; k < 8; k++) {
     let q = 2 * p + vec3i(k & 1, (k >> 1) & 1, k >> 2);
@@ -199,7 +254,8 @@ struct BP { axis: u32, rS: f32, rC: f32, pad: f32 }
   textureStore(dst, p, vec4f(x, col * x));
 }
 `
-const COARSE_WGSL = /* wgsl */`
+const coarseWGSL = sparse => /* wgsl */`
+${sparse ? BRICKS_WGSL : ''}
 @group(0) @binding(0) var fieldT: texture_3d<f32>;
 @group(0) @binding(1) var coarse: texture_storage_3d<rgba16float, write>;
 @compute @workgroup_size(4, 4, 4) fn coarsen(@builtin(global_invocation_id) id: vec3u) {
@@ -207,6 +263,7 @@ const COARSE_WGSL = /* wgsl */`
   if (any(id >= cd)) { return; }
   let fd = vec3i(textureDimensions(fieldT));
   let base = vec3i(id) * 4;
+  ${sparse ? 'if (!marked(base - 2, base + 5, fd, false)) { if (marked(base - 2, base + 5, fd, true)) { textureStore(coarse, id, vec4f(0.0, 0.0, 0.0, 1.0)); } return; }' : ''}
   var m = 0.0;
   for (var z = -1; z <= 4; z++) {
     for (var y = -1; y <= 4; y++) {
@@ -898,10 +955,19 @@ fn fxaa(uv: vec2f) -> vec3f {
 export function createRenderer (device, format) {
   const mod = (code, label) => { const m = device.createShaderModule({ code, label }); m.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render ${label} ${x.lineNum}:${x.linePos} ${x.message}`) }); return m }
   const splatPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(splatWGSL(false), 'splat'), entryPoint: 'splat' } })
-  const resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(RESOLVE_WGSL, 'resolve'), entryPoint: 'resolve' } })
-  const halfPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(HALF_WGSL, 'half'), entryPoint: 'half' } })
+  const resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(resolveWGSL(false), 'resolve'), entryPoint: 'resolve' } })
+  const halfPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(halfWGSL(false), 'half'), entryPoint: 'half' } })
+  // Sparse field's (BRICKS_WGSL)
+  const sp = {
+    splat: device.createComputePipeline({ layout: 'auto', compute: { module: mod(splatWGSL(false, true), 'splat sparse'), entryPoint: 'splat' } }),
+    resolve: device.createComputePipeline({ layout: 'auto', compute: { module: mod(resolveWGSL(true), 'resolve sparse'), entryPoint: 'resolve' } }),
+    clear: device.createComputePipeline({ layout: 'auto', compute: { module: mod(CLEAR_WGSL, 'clear bricks'), entryPoint: 'clearBricks' } }),
+    half: device.createComputePipeline({ layout: 'auto', compute: { module: mod(halfWGSL(true), 'half sparse'), entryPoint: 'half' } }),
+    coarse: device.createComputePipeline({ layout: 'auto', compute: { module: mod(coarseWGSL(true), 'coarse sparse'), entryPoint: 'coarsen' } }),
+    force: [0, 1].map(k => { const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array([k, 0, 0, 0])); return b })
+  }
   const blurPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(BLUR_WGSL, 'blur'), entryPoint: 'blur' } })
-  const coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(COARSE_WGSL, 'coarse'), entryPoint: 'coarsen' } })
+  const coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(coarseWGSL(false), 'coarse'), entryPoint: 'coarsen' } })
   const gatePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(GATE_WGSL, 'gate'), entryPoint: 'dilate' } })
   const marchModule = mod(marchWGSL(false), 'march')
   const marchPipe = device.createRenderPipeline({
@@ -948,7 +1014,7 @@ export function createRenderer (device, format) {
     const V = s.rx * s.ry * s.rz
     const cnt = device.createBuffer({ size: 4 * V, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
     s.owned.push(cnt)
-    const splatBG = device.createBindGroup({ layout: P.splat.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: s.sim.posBuf } }, { binding: 2, resource: { buffer: s.racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: s.sim.densBuf } }, { binding: 5, resource: { buffer: cnt } }, { binding: 6, resource: { buffer: s.sim.buffers.GF } }, { binding: 7, resource: { buffer: P.dsp } }] })
+    const splatBG = s.sparse.map(sb => device.createBindGroup({ layout: P.splat.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: s.sim.posBuf } }, { binding: 2, resource: { buffer: s.racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: s.sim.densBuf } }, { binding: 5, resource: { buffer: cnt } }, { binding: 6, resource: { buffer: s.sim.buffers.GF } }, { binding: 7, resource: { buffer: P.dsp } }, { binding: 8, resource: { buffer: sb.bricks } }] }))
     const marchWith = shade => device.createBindGroup({ layout: P.march.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: s.fieldTex.createView() }, { binding: 2, resource: s.coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: s.gateTex.createView() }, { binding: 6, resource: { buffer: P.dbu } }, { binding: 7, resource: { buffer: P.stats } }, { binding: 8, resource: { buffer: cnt } }] })
     s.debug = { cnt, V, splatBG, marchBG: marchWith(s.fieldTex), marchSmoothBG: marchWith(s.smoothTex) }
     return s.debug
@@ -980,10 +1046,24 @@ export function createRenderer (device, format) {
     const blurBG = [[blurB, blurA], [blurA, blurB], [blurB, smoothTex]].map(([a, b], k) => device.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: blurBufs[k] } }, { binding: 1, resource: a.createView() }, { binding: 2, resource: b.createView() }] }))
     const coarseBG = device.createBindGroup({ layout: coarsePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: coarseTex.createView() }] })
     const gateBG = device.createBindGroup({ layout: gatePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: coarseTex.createView() }, { binding: 1, resource: gateTex.createView() }] })
+    const bricks = [0, 1].map(() => device.createBuffer({ size: 4 * cx * cy * cz, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
+    const ent = (b, r) => ({ binding: b, resource: r.createView ? r.createView() : { buffer: r } })
+    const sparse = [0, 1].map(par => {
+      const C = bricks[par]; const P = bricks[1 - par]
+      const masks = f => [ent(8, C), ent(9, P), ent(10, sp.force[f])]
+      return {
+        bricks: C,
+        splatBG: device.createBindGroup({ layout: sp.splat.getBindGroupLayout(0), entries: [ent(0, rpBuf), ent(1, sim.posBuf), ent(2, racc), ent(3, prevBuf), ent(4, sim.densBuf), ent(8, C)] }),
+        resolveBG: [0, 1].map(f => device.createBindGroup({ layout: sp.resolve.getBindGroupLayout(0), entries: [ent(0, rpBuf), ent(1, racc), ent(2, fieldTex), ...masks(f)] })),
+        clearBG: device.createBindGroup({ layout: sp.clear.getBindGroupLayout(0), entries: [ent(0, rpBuf), ent(1, racc), ent(8, C)] }),
+        halfBG: [0, 1].map(f => device.createBindGroup({ layout: sp.half.getBindGroupLayout(0), entries: [ent(0, fieldTex), ent(1, blurB), ...masks(f)] })),
+        coarseBG: [0, 1].map(f => device.createBindGroup({ layout: sp.coarse.getBindGroupLayout(0), entries: [ent(0, fieldTex), ent(1, coarseTex), ...masks(f)] }))
+      }
+    })
     const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: gateTex.createView() }] })
     const marchBG = marchWith(fieldTex)
     const marchSmoothBG = marchWith(smoothTex)
-    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, debug: null, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB] }
+    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, debug: null, sparse, parity: 0, sparseOK: false, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB, ...bricks] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, 0]))
   }
   // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
@@ -1014,22 +1094,37 @@ export function createRenderer (device, format) {
   function buildField (encoder, o, prof = null) {
     const s = state
     setLook(o)
-    encoder.clearBuffer(s.racc)
+    // Sparse field (o.sparse, BRICKS_WGSL): this frame's bricks are the other buffer, cleared; the
+    // accumulation was left clear by the last sparse frame, unless there was none just before (force)
+    const sparse = o.sparse !== false
+    const force = sparse && !s.sparseOK ? 1 : 0
+    let sb = null
+    if (sparse) { s.parity = 1 - s.parity; sb = s.sparse[s.parity]; encoder.clearBuffer(sb.bricks) }
+    if (!sparse || force) encoder.clearBuffer(s.racc)
+    s.sparseOK = sparse
     const splat = computePhase(encoder, prof, 'draw/splat')
     if (o.debug) {
       const d = debugOf()
       encoder.clearBuffer(d.cnt)
       device.queue.writeBuffer(debugPipes.dsp, 0, new Uint32Array([o.debug, 14 * s.sim.nodes, o.flip ? 1 : 0, 0]))
-      splat.run(debugPipes.splat, d.splatBG, 'splat', Math.ceil(s.sim.n / WG))
-    } else splat.run(splatPipe, s.splatBG, 'splat', Math.ceil(s.sim.n / WG))
+      splat.run(debugPipes.splat, d.splatBG[s.parity], 'splat', Math.ceil(s.sim.n / WG))
+    } else if (sparse) splat.run(sp.splat, sb.splatBG, 'splat', Math.ceil(s.sim.n / WG))
+    else splat.run(splatPipe, s.splatBG, 'splat', Math.ceil(s.sim.n / WG))
     splat.end()
     const field = computePhase(encoder, prof, 'draw/field')
-    field.run(resolvePipe, s.resolveBG, 'resolve', Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
-    field.run(coarsePipe, s.coarseBG, 'coarse max', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    if (sparse) {
+      field.run(sp.resolve, sb.resolveBG[force], 'resolve', s.cx, s.cy, s.cz)
+      field.run(sp.clear, sb.clearBG, 'clear', s.cx, s.cy, s.cz)
+      field.run(sp.coarse, sb.coarseBG[force], 'coarse max', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    } else {
+      field.run(resolvePipe, s.resolveBG, 'resolve', Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
+      field.run(coarsePipe, s.coarseBG, 'coarse max', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    }
     field.run(gatePipe, s.gateBG, 'gate', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
     if (s.blur[1] > 0) {
       const [hx, hy, hz] = s.hd.map(d => Math.ceil(d / 4))
-      field.run(halfPipe, s.halfBG, 'halve', hx, hy, hz)
+      if (sparse) field.run(sp.half, sb.halfBG[force], 'halve', hx, hy, hz)
+      else field.run(halfPipe, s.halfBG, 'halve', hx, hy, hz)
       for (const bg of s.blurBG) field.run(blurPipe, bg, 'blur', hx, hy, hz)
     }
     field.end()
