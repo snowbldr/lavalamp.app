@@ -27,6 +27,7 @@ const defaults = {
   // rectangular tank the floor is 0.08 of the height under the screen's edge at the glass, and the pool
   // showed as a sliver along the bottom
   pool: 0.2,
+  under: 2, // Fit: the floor this many spacings under the screen's bottom edge, the pool that much deeper (geometry.js); 0: the pots' rims showed as notches along the bottom
   round: false, // the pots revolved (round) instead of extruded
   // The pots and bottles: noise (pots.js layoutNoise; Robert: "the grid is too regular. we should make
   // it look more like random noise isntead of a grid"), count of them over the floor's x by z as blue

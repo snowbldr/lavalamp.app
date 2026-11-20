@@ -773,7 +773,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     }
     return p[1] > geo.floorAt(p[2]) + 0.3 * spacing && p[1] < geo.ceilAt(p[2])
   }
-  const poolTop = pool * geo.refH
+  const poolTop = pool * geo.refH + (geo.hidden || 0) // the floor hidden under the screen (geometry.js under): as deep as that more, so the visible pool is the same
   for (let y = geo.floorMin + 0.5 * spacing; y < geo.ceilMax; y += spacing) {
     let any = false
     for (let z = geo.box.lo[2] + 0.5 * spacing; z < geo.box.hi[2]; z += spacing) {

@@ -15,6 +15,16 @@
 // tank the view itself, a truncated pyramid (each wall a plane through the view's edge), so nothing
 // is hidden, at the price of a floor sloping down into the monitor and walls flaring out.
 //
+// In Fit the floor is not quite the view's bottom plane but that plane lowered by `under` spacings
+// (Robert: "a familiar problem is back, the tops of the pots are visible as small empty spots").
+// With the floor exactly on the screen's bottom edge, the lava's surface rounds off where it meets the
+// pots' rims in the floor, and the background showed through in notches 3 to 4 px tall at the mouths'
+// edges along the bottom row (seed 1 at lava time 12: 7 notches, 205 px in the bottom 8 rows, and
+// 800 px in the two bottom corners; the same with the grid and random layouts and with Droplets 0, none
+// with Fit off, so it came with Fit). At 1 spacing under, none at lava time 12 and 40; 2 for room.
+// The 2D lamp's answer (app.js FLOOR_HIDDEN): the floor a little below the screen, the pool deepened
+// by as much (sim.js createSim, geo.hidden), so the visible pool is as deep as before.
+//
 // The cylinder (Robert: "a cylinder instead of a box. Again big enough so the top and the bottom fill
 // the whole screen at the back and wide enough that it fills the whole screen and being viewed from
 // the outside, then we rotate the lavalamp while it's playing"): upright, its axis the y axis at
@@ -70,11 +80,13 @@ export function buildGeometry (o, aspect) {
   const k = (L + D) / L
   const hx = Ws / 2 * k
   let planes, lines
+  let hidden = 0
   if (o.fit) {
     const sx = Ws / (2 * L)
     const sy = Hs / (2 * L)
-    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, -sy], 0), plane([0, 1, -sy], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
-    lines = [0, -sy, Hs, sy]
+    hidden = (o.under ?? 0) * SPACING
+    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, -sy], hidden), plane([0, 1, -sy], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
+    lines = [-hidden, -sy, Hs, sy]
   } else {
     const fy = Hs / 2 - Hs / 2 * k
     const cy = Hs / 2 + Hs / 2 * k
@@ -87,7 +99,7 @@ export function buildGeometry (o, aspect) {
   const ceilMax = Math.max(ceilAt(0), ceilAt(D))
   return {
     kind: 'tank', kindId: 0, fit: !!o.fit, Hs, refH: Hs, Ws, L, depth: D, halfX: hx, tv, aspect,
-    planes, lines, floorAt, ceilAt, floorMin, ceilMax,
+    planes, lines, floorAt, ceilAt, floorMin, ceilMax, hidden,
     box: { lo: [-hx, floorMin, 0], hi: [hx, ceilMax, D] },
     span: o.fit ? Ws / 2 : hx,
     depthSpan: D,
