@@ -58,6 +58,18 @@
 //     grid's wider reach scaled by gridConduct).
 // The bulk is held at Relax's own packing (HYBRID_DEFAULTS restCell), so the seam between the two
 // is not a step in density.
+//
+// The fast grid (Robert: "It's definitely faster, but I feel like we're just scratching the surface
+// here"). Measured first, by the timestamps at 189k particles: the grid (splat, solve, read back) was
+// about 1 ms of the pilot's 7.3, the band's six neighbour walks about 5.7. So the band's walks are what
+// it cuts: g2p lists the band particles, nbrBuild walks the cells once for each and lists its
+// neighbours (within SKIN radii), and the density, relax, kick and viscosity passes read the list.
+// Steps 7.35 to 5.12 ms (Relax 10.88), the lava's numbers as the pilot's. Tried first and rejected,
+// by the number: a thinner band (Band by reach) alone saved nothing (the bulk 47% to 64%, the step
+// 7.4 to 7.6 ms): a workgroup of sorted particles at the surface costs as much with a few band
+// particles in it as with all; and the sweeps in tiles of workgroup memory (see gridNodes).
+// Two knobs raise the bulk further: Band by reach (the band from the particle itself, fractions of a
+// cell) and Pot bulk (the pots' deep lava); with both the step is 4.44 ms. ?fastGrid=0 is the pilot.
 
 import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot, potExtent } from './pots.js'
 import { SPACING } from './geometry.js'
@@ -66,6 +78,35 @@ const WG = 64
 const MAX_ELEMENTS = 160 // lit at once: the floor's heaters and the ceiling's chillers (only the lit ones are sent)
 const MAX_TOUCHES = 4
 const COUNTERS = 12
+
+// The band's walks (density, relax, kick, viscosity): with the fast grid, each band particle's
+// neighbours listed once a step (nbrBuild) and read from the list (a particle past the list's room,
+// or with more neighbours than it holds, walks the cells as before); body: the pair's code, with i,
+// j and p in scope. The list keeps the walk's order, so its sums are the walk's.
+function neighbours (body) {
+  return `  let nl = nbrList(slot);
+  if (nl.y != NONE) {
+    for (var m = 0u; m < nl.y; m++) {
+      let j = NB[nl.x + m * P.nbCap];
+${body}
+    }
+  } else {
+    let cw = cellOf3(p);
+    for (var dz = -1; dz <= 1; dz++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        let run = rowRun(cw, dy, dz);
+        for (var k = run.x; k < run.y; k++) {
+          let j = U[SORTED(k)];
+          if (j == i) { continue; }
+${body}
+        }
+      }
+    }
+  }`
+}
+const MAXN = 112 // a band particle's listed neighbours (73 within the radius at the rest packing, 85 within the skin)
+const NB_SHARE = 0.6 // the list's room, of the particles (the band is about 30 to 50% of them)
+const SKIN = 1.05 // listed within this many radii: the relax moves a particle about a tenth of a spacing an iteration
 
 const SHADER = /* wgsl */`
 struct Params {
@@ -84,6 +125,9 @@ struct Params {
   reserveCool: f32, glass: f32, suck: f32, restCell: f32,
   hyb: u32, band: u32, flip: f32, packing: f32,
   liquid: f32, fullFrac: f32, omega: f32, gridConduct: f32,
+  pad0: u32, byReach: u32, bandR: f32, potBulk: f32,
+  merge: u32, ratio: u32, mergeDepth: f32, listed: u32,
+  nbCap: u32, pad2: u32, pad3: u32, pad4: u32,
 }
 struct Geo { n: array<vec4f, 6>, t1: array<vec4f, 6>, t2: array<vec4f, 6>, lines: vec4f }
 struct Element { x: f32, z: f32, radius: f32, half: f32, heat: f32, glow: f32, halfZ: f32, pot: f32 }
@@ -470,6 +514,20 @@ fn countCells(@builtin(global_invocation_id) id: vec3u) {
 }
 const SCAN_BLOCK = 1024u;
 fn BLOCKSUM(b: u32) -> u32 { return 2u * P.capacity + P.cells + 1u + b; }
+fn BAND_LIST(j: u32) -> u32 { return 2u * P.capacity + P.cells + 1u + (P.cells + SCAN_BLOCK - 1u) / SCAN_BLOCK + j; }
+// The particle a band pass's thread takes: the sorted order's, or with the fast grid the band's list
+// (BAND_COUNT, in the grid's atomics). NONE: nothing to do.
+const NONE = 0xffffffffu;
+fn pick(k: u32) -> u32 {
+  if (P.listed == 1u) { if (k >= u32(atomicLoad(&GA[BAND_COUNT()]))) { return NONE; } return U[BAND_LIST(k)]; }
+  if (k >= P.n) { return NONE; }
+  return U[SORTED(k)];
+}
+fn pickPlain(k: u32) -> u32 {
+  if (P.listed == 1u) { if (k >= u32(atomicLoad(&GA[BAND_COUNT()]))) { return NONE; } return U[BAND_LIST(k)]; }
+  if (k >= P.n) { return NONE; }
+  return k;
+}
 var<workgroup> sums: array<u32, 256>;
 @compute @workgroup_size(256)
 fn scanBlocks(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lid: u32) {
@@ -535,27 +593,20 @@ fn rowRun(c: vec3i, dy: i32, dz: i32) -> vec2u {
 
 @compute @workgroup_size(${WG})
 fn density(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= P.n) { return; }
-  let i = U[SORTED(id.x)];
+  let i = pick(id.x);
+  if (i == NONE) { return; }
+  let slot = id.x;
   if (bulk(i)) { return; } // FLIP N RELAX: set by g2p
   let p = V[POS(i)].xyz;
   let c = cellOf3(p);
   var d = 0.0;
   var dn = 0.0;
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
-      let run = rowRun(c, dy, dz);
-      for (var k = run.x; k < run.y; k++) {
-        let j = U[SORTED(k)];
-        if (j == i) { continue; }
+${neighbours(`
         let r = length(V[POS(j)].xyz - p);
         if (r >= P.radius) { continue; }
         let g = 1.0 - r / P.radius;
         d += g * g;
-        dn += g * g * g;
-      }
-    }
-  }
+        dn += g * g * g;`)}
   if (F[HOME(i)] < 0.0) { let gs = glass(p, 0.0, 0.0); d += gs.d; dn += gs.dn; }
   F[DENS(i)] = d;
   F[PRESS(i)] = P.stiffness * (d - P.rest);
@@ -565,8 +616,9 @@ fn density(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(${WG})
 fn relax(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= P.n) { return; }
-  let i = U[SORTED(id.x)];
+  let i = pick(id.x);
+  if (i == NONE) { return; }
+  let slot = id.x;
   if (bulk(i)) { V[POSOUT(i)] = V[POS(i)]; return; }
   let p = V[POS(i)].xyz;
   let c = cellOf3(p);
@@ -575,22 +627,14 @@ fn relax(@builtin(global_invocation_id) id: vec3u) {
   let ni = F[NEAR(i)];
   var own = vec3f(0.0);
   var pushed = vec3f(0.0);
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
-      let run = rowRun(c, dy, dz);
-      for (var k = run.x; k < run.y; k++) {
-        let j = U[SORTED(k)];
-        if (j == i) { continue; }
+${neighbours(`
         let dv = V[POS(j)].xyz - p;
         let r = length(dv);
         if (r >= P.radius || r == 0.0) { continue; }
         let g = 1.0 - r / P.radius;
         let u = dv / r;
         own += u * ((pi * g + ni * g * g) * dt2);
-        pushed -= u * ((F[PRESS(j)] * g + F[NEAR(j)] * g * g) * dt2) * P.share;
-      }
-    }
-  }
+        pushed -= u * ((F[PRESS(j)] * g + F[NEAR(j)] * g * g) * dt2) * P.share;`)}
   if (F[HOME(i)] < 0.0) { let gs = glass(p, pi, ni); own += gs.s; pushed -= gs.s * P.share; }
   var delta = (pushed - own) * P.jacobi;
   let prev = V[DELTA(i)].xyz;
@@ -617,13 +661,15 @@ fn relax(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(${WG})
 fn copyPos(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x < P.n) { V[POS(id.x)] = V[POSOUT(id.x)]; }
+  let i = pickPlain(id.x);
+  if (i != NONE) { V[POS(i)] = V[POSOUT(i)]; }
 }
 
 @compute @workgroup_size(${WG})
 fn kick(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= P.n) { return; }
-  let i = U[SORTED(id.x)];
+  let i = pick(id.x);
+  if (i == NONE) { return; }
+  let slot = id.x;
   if (bulk(i)) { return; }
   let p = V[POS(i)].xyz;
   var v = V[VEL(i)].xyz;
@@ -636,21 +682,13 @@ fn kick(@builtin(global_invocation_id) id: vec3u) {
     var sum = p - V[PX(i)].xyz;
     var weight = 1.0;
     let c = cellOf3(p);
-    for (var dz = -1; dz <= 1; dz++) {
-      for (var dy = -1; dy <= 1; dy++) {
-        let run = rowRun(c, dy, dz);
-        for (var k = run.x; k < run.y; k++) {
-          let j = U[SORTED(k)];
-          if (j == i) { continue; }
+${neighbours(`
           let pj = V[POS(j)].xyz;
           let r = length(pj - p);
           if (r >= P.radius) { continue; }
           let g = 1.0 - r / P.radius;
           sum += g * (pj - V[PX(j)].xyz);
-          weight += g;
-        }
-      }
-    }
+          weight += g;`)}
     v += sum / weight / P.dt * P.kick * P.jacobi;
     let speed = length(v);
     let limit = P.cap * P.gravity;
@@ -666,8 +704,9 @@ fn kick(@builtin(global_invocation_id) id: vec3u) {
 // Viscosity and conduction in one walk (pilot two's viscConduct), heat between two pots through glass.
 @compute @workgroup_size(${WG})
 fn viscConduct(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= P.n) { return; }
-  let i = U[SORTED(id.x)];
+  let i = pick(id.x);
+  if (i == NONE) { return; }
+  let slot = id.x;
   let p = V[POS(i)].xyz;
   let vi = V[VEL(i)].xyz;
   let t = F[TEMP(i)];
@@ -683,12 +722,7 @@ fn viscConduct(@builtin(global_invocation_id) id: vec3u) {
   var weight = 0.0;
   var heat = 0.0;
   let c = cellOf3(p);
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
-      let run = rowRun(c, dy, dz);
-      for (var k = run.x; k < run.y; k++) {
-        let j = U[SORTED(k)];
-        if (j == i) { continue; }
+${neighbours(`
         let dv = V[POS(j)].xyz - p;
         let r = length(dv);
         if (r >= P.radius) { continue; }
@@ -705,10 +739,7 @@ fn viscConduct(@builtin(global_invocation_id) id: vec3u) {
         let other = F[HOME(j)];
         if (home >= 0.0 && other >= 0.0 && other != home) { g *= P.glass; }
         weight += g;
-        heat += g * F[TEMP(j)];
-      }
-    }
-  }
+        heat += g * F[TEMP(j)];`)}
   if (total > 0.0) { v -= impulse * ((1.0 - exp(-total)) / total); }
   V[VELOUT(i)] = vec4f(v, 0.0);
   let around = select(t, heat / weight, weight > 0.0);
@@ -716,8 +747,8 @@ fn viscConduct(@builtin(global_invocation_id) id: vec3u) {
 }
 @compute @workgroup_size(${WG})
 fn copyBoth(@builtin(global_invocation_id) id: vec3u) {
-  let i = id.x;
-  if (i < P.n) { V[VEL(i)] = V[VELOUT(i)]; let t = F[TEMPOUT(i)]; F[TEMP(i)] = t; V[POS(i)].w = t; }
+  let i = pickPlain(id.x);
+  if (i != NONE) { V[VEL(i)] = V[VELOUT(i)]; let t = F[TEMPOUT(i)]; F[TEMP(i)] = t; V[POS(i)].w = t; }
 }
 // The particles put in cell order (pilot two), HOME carried in the pressure's slot (rebuilt by every
 // density pass before it is read).
@@ -758,6 +789,34 @@ fn put3(@builtin(global_invocation_id) id: vec3u) {
 // spacings), the bulk made divergence free on it, the surface band relaxed as above.
 @group(0) @binding(8) var<storage, read_write> GA: array<atomic<i32>>;
 @group(0) @binding(9) var<storage, read_write> GF: array<f32>;
+@group(0) @binding(10) var<storage, read_write> NB: array<u32>; // MAXN rows of NB_CAP (a row is every list's m-th, so a workgroup reads one run), then the counts
+fn NB_CAP() -> u32 { return P.nbCap; }
+fn nbrList(slot: u32) -> vec2u {
+  if (P.listed == 0u || slot >= P.nbCap) { return vec2u(0u, NONE); }
+  return vec2u(slot, NB[P.nbCap * ${MAXN}u + slot]);
+}
+@compute @workgroup_size(${WG})
+fn nbrBuild(@builtin(global_invocation_id) id: vec3u) {
+  let i = pick(id.x);
+  if (i == NONE || id.x >= P.nbCap) { return; }
+  let p = V[POS(i)].xyz;
+  let c = cellOf3(p);
+  let reach = P.radius * ${SKIN};
+  var m = 0u;
+  for (var dz = -1; dz <= 1; dz++) {
+    for (var dy = -1; dy <= 1; dy++) {
+      let run = rowRun(c, dy, dz);
+      for (var k = run.x; k < run.y; k++) {
+        let j = U[SORTED(k)];
+        if (j == i) { continue; }
+        if (length(V[POS(j)].xyz - p) >= reach) { continue; }
+        if (m < ${MAXN}u) { NB[m * P.nbCap + id.x] = j; }
+        m++;
+      }
+    }
+  }
+  NB[P.nbCap * ${MAXN}u + id.x] = select(NONE, m, m <= ${MAXN}u);
+}
 // fixed point for the splat's integer atomics: velocity times weight, weight, temperature times weight
 const VS = 256.0;
 const WS = 65536.0;
@@ -777,6 +836,7 @@ fn GA_SUM(c: u32, k: u32) -> u32 { return c * NN() + k; }
 fn GA_W(c: u32, k: u32) -> u32 { return (3u + c) * NN() + k; }
 fn GA_CW(k: u32) -> u32 { return 6u * NN() + k; }
 fn GA_CT(k: u32) -> u32 { return 7u * NN() + k; }
+fn BAND_COUNT() -> u32 { return 8u * NN(); }
 fn GF_V(sec: u32, c: u32, k: u32) -> u32 { return (sec + c) * NN() + k; } // sec 0: the solved velocity, 3: before the solve
 fn GF_TYPE(k: u32) -> u32 { return 6u * NN() + k; } // 0 empty, 1 lava, 2 solid
 fn GF_Q(k: u32) -> u32 { return 7u * NN() + k; }
@@ -787,6 +847,8 @@ fn GF_STATIC(k: u32) -> u32 { return 11u * NN() + k; }
 fn GF_W(k: u32) -> u32 { return 12u * NN() + k; }
 fn GF_T(k: u32) -> u32 { return 13u * NN() + k; }
 fn GF_FLAG(i: u32) -> u32 { return 14u * NN() + i; }
+// the cells' support for Band by reach: of the rest packing, at most 1, in the open tank; 2 solid; 3 plus it in a pot
+fn GF_SUP(k: u32) -> u32 { return 14u * NN() + P.capacity + 1u + k; }
 fn bulk(i: u32) -> bool { return P.hyb == 1u && GF[GF_FLAG(i)] > 0.5; }
 
 @compute @workgroup_size(${WG})
@@ -870,6 +932,7 @@ fn gridCells(@builtin(global_invocation_id) id: vec3u) {
   if (solid) { ty = 2.0; } else if (w >= P.liquid * rho) { ty = 1.0; }
   GF[GF_TYPE(k)] = ty;
   GF[GF_OK(k)] = select(0.0, 1.0, solid || (!pot && w >= P.fullFrac * rho));
+  GF[GF_SUP(k)] = select(select(min(w / rho, 1.0), 3.0 + min(w / rho, 1.0), pot), 2.0, solid);
   if (ty != 1.0) { GF[GF_Q(k)] = 0.0; }
 }
 fn solidSide(q: vec3i) -> bool { return !cellValid(q) || GF[GF_TYPE(cellIndex(q))] > 1.5; }
@@ -947,6 +1010,73 @@ fn solveCell(k: u32, parity: i32) {
 fn solveRed(@builtin(global_invocation_id) id: vec3u) { solveCell(id.x, 0); }
 @compute @workgroup_size(${WG})
 fn solveBlack(@builtin(global_invocation_id) id: vec3u) { solveCell(id.x, 1); }
+
+// ---- The fast grid (Fast grid on, the default): the cells and the faces in one pass that also
+// clears the splat's atomics as it reads them (no clearing pass), the band's cells and the divergence
+// in one. The sweeps stay the pilot's, every cell, red then black: by the timestamps the whole solve
+// is 0.1 to 0.2 ms of a 7 ms step, and sweeps in tiles of workgroup memory (8 by 8 by 4 cells, a cell
+// of halo, four sweeps a pass) were tried first and rejected: the halo is frozen for a pass, and the
+// lava is only 14 cells deep, so after one pass the residual was 2.9 of the divergence where four
+// global sweeps leave 0.12 (8 sweeps: 0.69 to 0.82 against 0.025 to 0.035), a different, squashier
+// lava for Robert's Iterations 8.
+@compute @workgroup_size(${WG})
+fn gridNodes(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x;
+  if (k == 0u) { atomicStore(&GA[BAND_COUNT()], 0); }
+  if (k < P.cells) {
+    let w = f32(atomicExchange(&GA[GA_CW(k)], 0)) / WS;
+    let tw = f32(atomicExchange(&GA[GA_CT(k)], 0));
+    GF[GF_W(k)] = w;
+    GF[GF_T(k)] = select(0.0, tw / TS / w, w > 1e-3);
+    let st = GF[GF_STATIC(k)];
+    let solid = st == 1.0;
+    let pot = st == 2.0;
+    var ty = 0.0;
+    if (solid) { ty = 2.0; } else if (w >= P.liquid * P.restCell) { ty = 1.0; }
+    GF[GF_TYPE(k)] = ty;
+    GF[GF_OK(k)] = select(0.0, 1.0, solid || (!pot && w >= P.fullFrac * P.restCell));
+    let su = min(w / P.restCell, 1.0);
+    GF[GF_SUP(k)] = select(select(su, 3.0 + su, pot), 2.0, solid);
+    if (ty != 1.0) { GF[GF_Q(k)] = 0.0; }
+  }
+  if (k >= NN()) { return; }
+  let q = nodeOf(k);
+  for (var c = 0u; c < 3u; c++) {
+    if (!faceValid(c, q)) { continue; }
+    let w = f32(atomicExchange(&GA[GA_W(c, k)], 0)) / WS;
+    let sum = f32(atomicExchange(&GA[GA_SUM(c, k)], 0));
+    var v = select(0.0, sum / VS / w, w > 1e-3);
+    if (staticSolid(q - axisOf(c)) || staticSolid(q)) { v = 0.0; }
+    GF[GF_V(0u, c, k)] = v;
+    GF[GF_V(3u, c, k)] = v;
+  }
+}
+fn staticSolid(q: vec3i) -> bool { return !cellValid(q) || GF[GF_STATIC(cellIndex(q))] == 1.0; }
+// classify and divergence in one pass (the divergence reads only its own cell's band)
+@compute @workgroup_size(${WG})
+fn cellPrep(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x;
+  if (k >= P.cells) { return; }
+  let q = cellAt(k);
+  let lava = GF[GF_TYPE(k)] == 1.0;
+  var full = lava;
+  let r = i32(P.band);
+  for (var dz = -r; dz <= r && full; dz++) {
+    for (var dy = -r; dy <= r && full; dy++) {
+      for (var dx = -r; dx <= r; dx++) {
+        let n = q + vec3i(dx, dy, dz);
+        if (cellValid(n) && GF[GF_OK(cellIndex(n))] < 0.5) { full = false; break; }
+      }
+    }
+  }
+  GF[GF_FULL(k)] = select(0.0, 1.0, full);
+  if (!lava) { GF[GF_DIV(k)] = 0.0; return; }
+  var d = 0.0;
+  for (var c = 0u; c < 3u; c++) { d += GF[GF_V(0u, c, nid(q + axisOf(c)))] - GF[GF_V(0u, c, nid(q))]; }
+  d /= P.origin.w;
+  let e = GF[GF_W(k)] / P.restCell - 1.0;
+  GF[GF_DIV(k)] = d - P.packing * select(max(e, 0.0), e, P.suck > 0.5 && full) / P.dt;
+}
 @compute @workgroup_size(${WG})
 fn project(@builtin(global_invocation_id) id: vec3u) {
   let k = id.x;
@@ -1002,18 +1132,92 @@ fn sampleCells(p: vec3f) -> vec2f {
   }
   return vec2f(w, select(0.0, t / w, w > 0.0));
 }
+// Band by reach: the cells' support (GF_SUP) read trilinearly at Band cells from the particle itself,
+// along the axes and the diagonals; bulk when every reading is full. Band by cell asked it of every
+// cell within Band of the particle's cell, which put the band's inner edge one and a half to two cells
+// under the surface; here it sits Band under it, and Band can be a fraction. A sample sees cells on its
+// own side of the floor's (the ceiling's) line only: in the tank a pot's cells read empty, so the lava
+// over a mouth stays band as it was (with pot cells full the pool over the mouths went bulk and fewer
+// blobs rose: the grid's cell, 2.45 spacings, cannot hold a hot thread rising past cold lava sinking
+// in a neck a cell or two wide, PIC averages the two to nothing); in a pot the tank's read empty, and
+// only lava deeper than Pot bulk cells under the line may be bulk.
+const DIAG = 0.57735027;
+fn supportAt(x: vec3f, potSide: bool) -> f32 {
+  let f = (x - P.origin.xyz) / P.origin.w - vec3f(0.5);
+  let b = vec3i(floor(f));
+  let fr = f - floor(f);
+  var s = 0.0;
+  for (var o = 0u; o < 8u; o++) {
+    let d = cornerOf(o);
+    let q = b + d;
+    var v = 1.0; // past the grid: closed
+    if (cellValid(q)) {
+      let e = GF[GF_SUP(cellIndex(q))];
+      if (e > 2.5) { v = select(0.0, e - 3.0, potSide); }
+      else if (e < 1.5) { v = select(e, 0.0, potSide); }
+    }
+    s += tri3(fr, d) * v;
+  }
+  return s;
+}
+fn reachBulk(p: vec3f, home: f32) -> bool {
+  let inPot = home >= 0.0;
+  if (inPot) {
+    if (P.potBulk <= 0.0) { return false; }
+    let depth = select(p.y - ceilAt(p.z), floorAt(p.z) - p.y, home >= f32(P.nCeil));
+    if (depth < P.potBulk * P.origin.w) { return false; }
+  }
+  let r = P.bandR * P.origin.w;
+  for (var k = 0u; k < 14u; k++) {
+    var d: vec3f;
+    if (k < 6u) { d = vec3f(axisOf(k / 2u)) * select(-1.0, 1.0, (k & 1u) == 1u); }
+    else { let o = cornerOf(k - 6u); d = (vec3f(o) * 2.0 - 1.0) * DIAG; }
+    if (supportAt(p + d * r, inPot) < P.fullFrac) { return false; }
+  }
+  return true;
+}
 // Grid to the bulk's particles: the FLIP / PIC blend, the move redone at the solved velocity (the
 // fingers' push kept), the density and pressures the band reads from them taken from the cells'
 // weight (a uniform packing of w particles a cell has sum (1 - r/R)^2 = 4 pi w / 30, and the near
 // sum 4 pi w / 60, as the cell is a radius).
+// The fast grid also lists the band (BAND_LIST, in each workgroup's sorted order, a workgroup's run
+// placed by one atomic), so the band's walks run packed: a workgroup of the sorted particles at the
+// surface held a few band particles among many bulk ones and cost as much as a full band one, so a
+// thinner band had saved nothing (measured: bulk 47% to 64% of the particles, step 7.4 to 7.6 ms).
+// The bulk's conduction is done here then, and the band's passes visit the list only.
+var<workgroup> wband: array<u32, ${WG}>;
+var<workgroup> wbase: u32;
 @compute @workgroup_size(${WG})
-fn g2p(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= P.n) { return; }
-  let i = U[SORTED(id.x)];
+fn g2p(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
+  var band = 0u;
+  var i = 0u;
+  if (id.x < P.n) {
+    i = U[SORTED(id.x)];
+    band = select(1u, 0u, g2pOne(i));
+  }
+  if (P.listed == 0u) { return; }
+  wband[lid] = band;
+  workgroupBarrier();
+  for (var off = 1u; off < ${WG}u; off = off << 1u) {
+    var v = 0u;
+    if (lid >= off) { v = wband[lid - off]; }
+    workgroupBarrier();
+    wband[lid] += v;
+    workgroupBarrier();
+  }
+  if (lid == ${WG}u - 1u) { wbase = u32(atomicAdd(&GA[BAND_COUNT()], i32(wband[lid]))); }
+  let base = workgroupUniformLoad(&wbase);
+  if (band == 1u) { U[BAND_LIST(base + wband[lid] - 1u)] = i; }
+}
+fn g2pOne(i: u32) -> bool {
   let p = V[POS(i)].xyz;
-  let inside = F[HOME(i)] < 0.0 && GF[GF_FULL(cellIndex(cellOf3(p)))] > 0.5;
+  var inside = false;
+  let home = F[HOME(i)];
+  // the pots' lava (Pot bulk) by reach either way
+  if (P.byReach == 0u && home < 0.0) { inside = GF[GF_FULL(cellIndex(cellOf3(p)))] > 0.5; }
+  else { inside = reachBulk(p, home); }
   GF[GF_FLAG(i)] = select(0.0, 1.0, inside);
-  if (!inside) { return; }
+  if (!inside) { return false; }
   let vel = V[VEL(i)].xyz;
   let vg = sampleGrid(0u, p);
   var v = mix(vg, vel + vg - sampleGrid(3u, p), P.flip);
@@ -1021,15 +1225,19 @@ fn g2p(@builtin(global_invocation_id) id: vec3u) {
   let limit = P.cap * P.gravity;
   if (speed > limit) { v *= limit / speed; }
   let q = contain(i, p + (v - vel) * P.dt);
-  V[POS(i)] = vec4f(q, F[TEMP(i)]);
+  var t = F[TEMP(i)];
+  let cs = sampleCells(p);
+  if (P.listed == 1u) { t += P.conduction * P.gridConduct * (cs.y - t); F[TEMP(i)] = t; }
+  V[POS(i)] = vec4f(q, t);
   V[VEL(i)] = vec4f(v, 0.0);
   V[DELTA(i)] = vec4f(0.0);
-  let w = sampleCells(p).x;
+  let w = cs.x;
   let d = w * 0.41888;
   F[DENS(i)] = d;
   F[PRESS(i)] = P.stiffness * (d - P.rest);
   F[NEAR(i)] = P.near * w * 0.20944;
   atomicAdd(&A[MEAN()], u32(d * 64.0));
+  return true;
 }
 `
 
@@ -1066,7 +1274,7 @@ export const FIRE_DEFAULTS = {
 // s two sided, and fell to 11.8 one sided as the pool swelled.
 // Robert's first tune ("this is what's looking good so far, for FLIP N RELAX. Let's start here"): FLIP 0 (pure
 // PIC, a thick calm bulk), 8 sweeps, Packing 0.5; the pilot's were FLIP 0.5, 20 sweeps, Packing 0.1.
-export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
+export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'cell', potBulk: 0, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
 const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
 const WARMUP = 0.5
@@ -1133,10 +1341,11 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const n = pts.length
   const capacity = Math.max(WG, Math.ceil(n / WG) * WG)
   const gravity = SIM_DEFAULTS.gravityPer900 * geo.refH / 900
+  const nbCap = Math.ceil(n * NB_SHARE / WG) * WG
 
   const module = device.createShaderModule({ code: SHADER, label: 'tank3d sim' })
   module.getCompilationInfo().then(info => { for (const m of info.messages) if (m.type === 'error') console.error(`sim ${m.lineNum}:${m.linePos} ${m.message}`) })
-  const entries = ['drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3', 'clearGrid', 'staticCells', 'p2g', 'gridCells', 'gridFaces', 'classify', 'divergence', 'solveRed', 'solveBlack', 'project', 'g2p']
+  const entries = ['drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3', 'clearGrid', 'staticCells', 'p2g', 'gridCells', 'gridFaces', 'classify', 'divergence', 'solveRed', 'solveBlack', 'project', 'g2p', 'gridNodes', 'cellPrep', 'nbrBuild']
   const layout0 = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
@@ -1144,7 +1353,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
       ...[2, 3, 4, 5].map(binding => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } })),
       { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-      ...[8, 9].map(binding => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }))
+      ...[8, 9, 10].map(binding => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }))
     ]
   })
   const pl = device.createPipelineLayout({ bindGroupLayouts: [layout0] })
@@ -1154,18 +1363,19 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const vec4Bytes = capacity * 16
   const WORLD_BYTES = MAX_ELEMENTS * 32 + MAX_TOUCHES * 64
   const buffers = {
-    params: device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+    params: device.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     world: device.createBuffer({ size: WORLD_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     V: storage(7 * vec4Bytes),
     F: storage(6 * capacity * 4),
-    U: storage((2 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
+    U: storage((3 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
     A: storage((cells + 1 + COUNTERS) * 4),
     BOT: storage(MAX_POTS * POT_FLOATS * 4),
     G: device.createBuffer({ size: 19 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     GA: storage((8 * nodes + 2) * 4),
-    GF: storage((14 * nodes + capacity + 1) * 4)
+    GF: storage((15 * nodes + capacity + 1) * 4),
+    NB: storage(nbCap * (MAXN + 1) * 4)
   }
-  const order = ['params', 'world', 'V', 'F', 'U', 'A', 'BOT', 'G', 'GA', 'GF']
+  const order = ['params', 'world', 'V', 'F', 'U', 'A', 'BOT', 'G', 'GA', 'GF', 'NB']
   const bindGroup = device.createBindGroup({ layout: layout0, entries: order.map((name, binding) => ({ binding, resource: { buffer: buffers[name] } })) })
   {
     const pos = new Float32Array(capacity * 4)
@@ -1290,8 +1500,9 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   }
   let lit = []
   let staticDone = false
+  let lastFast = false
 
-  const pdata = new ArrayBuffer(256)
+  const pdata = new ArrayBuffer(304)
   const pu = new Uint32Array(pdata)
   const pf = new Float32Array(pdata)
   const wdata = new ArrayBuffer(WORLD_BYTES)
@@ -1319,6 +1530,10 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pu[52] = h.on ? 1 : 0; pu[53] = Math.round(h.band); pf[54] = h.flip; pf[55] = h.packing
     pf[50] = h.suck ? 1 : 0; pf[51] = h.restCell; pf[56] = h.liquid; pf[57] = h.fullFrac; pf[58] = h.omega; pf[59] = h.gridConduct
     if (h.on) pf[11] *= h.bandNear
+    pu[53] = Math.max(1, Math.round(h.band)) // by cell (and the divergence's band) in whole cells
+    pu[61] = h.bandBy === 'reach' ? 1 : 0; pf[62] = h.band; pf[63] = h.potBulk
+    pu[67] = h.on && h.fast ? 1 : 0 // the band's list (the fast grid)
+    pu[68] = nbCap
     device.queue.writeBuffer(buffers.params, 0, pdata)
     wf.fill(0)
     lit.forEach((el, k) => wf.set([el.x, el.z, el.radius, el.half, el.heat, el.glow, el.halfZ, el.pot], k * 8))
@@ -1350,23 +1565,29 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     // FLIP N RELAX's three phases (in Relax empty, their timestamps not written)
     const nc = Math.ceil(cells / WG)
     const nn = Math.ceil(nodes / WG)
+    // The fast grid (2 passes to the grid, 1 + 2 a sweep + 1 to solve, the band's neighbours listed)
+    // or the pilot's (5, 2 + 2 a sweep, the band walking the cells). The fast grid's pass clears the
+    // splat's atomics as it reads them, so a change to it clears them once.
+    const tiled = hy.fast
     phase('p2g', p => {
       if (!hy.on) return
       if (!staticDone) { run(p, 'staticCells', nc); staticDone = true }
-      run(p, 'clearGrid', Math.ceil((8 * nodes + 2) / (4 * WG)))
+      if (!tiled || !lastFast) run(p, 'clearGrid', Math.ceil((8 * nodes + 2) / (4 * WG)))
+      lastFast = tiled
       run(p, 'p2g', groups)
+      if (tiled) { run(p, 'gridNodes', nn); return }
       run(p, 'gridCells', nc)
       run(p, 'gridFaces', nn)
       run(p, 'classify', nc)
     })
     phase('pressure', p => {
       if (!hy.on) return
-      run(p, 'divergence', nc)
+      run(p, tiled ? 'cellPrep' : 'divergence', nc)
       for (let k = 0; k < hy.iters; k++) { run(p, 'solveRed', nc); run(p, 'solveBlack', nc) }
       run(p, 'project', nn)
     })
     phase('g2p', p => { if (hy.on) run(p, 'g2p', groups) })
-    phase('relax', p => { for (let k = 0; k < 2; k++) { run(p, 'density', groups); run(p, 'relax', groups); run(p, 'copyPos', groups) } })
+    phase('relax', p => { if (hy.on && tiled) run(p, 'nbrBuild', groups); for (let k = 0; k < 2; k++) { run(p, 'density', groups); run(p, 'relax', groups); run(p, 'copyPos', groups) } })
     phase('kick', p => run(p, 'kick', groups))
     phase('viscosity', p => { run(p, 'viscConduct', groups); run(p, 'copyBoth', groups) })
   }
@@ -1411,7 +1632,18 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     for (let k = 0; k < cells; k++) { types[type[k]]++; if (full[k] > 0.5) fullCells++ }
     const flags = g.subarray(8 * nodes, 8 * nodes + n)
     let bulk = 0; for (let i = 0; i < n; i++) if (flags[i] > 0.5) bulk++
-    return { bulk, share: +(bulk / n).toFixed(3), types, fullCells, cells }
+    return { bulk, share: +(bulk / n).toFixed(3), types, fullCells, cells, flags: flags.slice() }
+  }
+  // For measuring: bytes of one of the buffers, as a typed array of type
+  async function readBuffer (name, offset, bytes, type = Uint32Array) {
+    const buf = device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    const enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(buffers[name], offset, buf, 0, bytes)
+    device.queue.submit([enc.finish()])
+    await buf.mapAsync(GPUMapMode.READ)
+    const out = new type(buf.getMappedRange().slice(0))
+    buf.unmap(); buf.destroy()
+    return out
   }
   // what each pot was filled with at the start
   const potFill = new Array(layout.pots.length).fill(0)
@@ -1425,7 +1657,20 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     // each particle's density (the density pass's sum of (1 - r / radius)^2 over its neighbours), for
     // render.js to tell a droplet from a blob
     densBuf: buffers.F, densOffset: 4 * capacity * 4,
-    step, read, readHybrid, buffers, nodes, dims: [cols, rows, layers], cell,
+    step, read, readHybrid, readBuffer, nbCap, maxNeighbours: MAXN, buffers, nodes, dims: [cols, rows, layers], cell,
+    // For measuring one pipeline alone: count dispatches of name over groups workgroups in one
+    // submission, the wall time a dispatch (it changes the lava: reload after).
+    async timeDispatch (name, groups, count = 10) {
+      const encoder = device.createCommandEncoder()
+      const pass = encoder.beginComputePass(); pass.setBindGroup(0, bindGroup); pass.setPipeline(pipes[name])
+      for (let k = 0; k < count; k++) pass.dispatchWorkgroups(groups)
+      pass.end()
+      await device.queue.onSubmittedWorkDone()
+      const t0 = performance.now()
+      device.queue.submit([encoder.finish()])
+      await device.queue.onSubmittedWorkDone()
+      return (performance.now() - t0) / count
+    },
     get time () { return time },
     destroy () { for (const b of Object.values(buffers)) b.destroy() }
   }

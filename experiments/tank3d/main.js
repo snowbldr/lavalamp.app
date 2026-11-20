@@ -115,6 +115,11 @@ const defaults = {
   packing: HYBRID_DEFAULTS.packing,
   suck: HYBRID_DEFAULTS.suck, // Packing both ways in the bulk (pulls a thin cell back together) or only out of a crowded one
   bandNear: HYBRID_DEFAULTS.bandNear,
+  // the fast grid (sim.js; for measuring, ?fastGrid=0 is the pilot's), the band measured from the
+  // particle (reach) or from its cell, and the pots' deep lava as bulk (cells under the line, 0 off)
+  fastGrid: HYBRID_DEFAULTS.fast,
+  bandBy: HYBRID_DEFAULTS.bandBy,
+  potBulk: HYBRID_DEFAULTS.potBulk,
   paused: false
 }
 
@@ -399,18 +404,20 @@ export async function start () {
   slider('Touch', 'touch', 0.02, 0.25, 0.005)
   heading('FLIP N RELAX')
   select('Sim', 'sim', [['relax', 'Relax'], ['flip', 'FLIP N RELAX']], () => showMode())
-  slider('Band', 'band', 1, 3, 1, null, 'The surface band, in grid cells (2.45 spacings each): a particle is bulk (moved by the grid) only when every cell this far round its own is full; the rest relax as in Relax. Wider: more relaxed, slower')
+  slider('Band', 'band', 0.25, 3, 0.25, null, 'The surface band, in grid cells (2.45 spacings each): a particle is bulk (moved by the grid) only when the lava is full this far round it (Band by reach: from the particle, fractions too; by cell: every cell this far round its own, whole cells); the rest relax as in Relax. Wider: more relaxed, slower')
+  select('Band by', 'bandBy', [['reach', 'reach'], ['cell', 'cell']], null)
   slider('FLIP', 'flip', 0, 1, 0.01, null, 'The bulk\'s FLIP share: 1 keeps each particle\'s own velocity (lively, splashy), 0 takes the grid\'s (PIC, thick and calm)')
   slider('Iterations', 'iters', 0, 80, 1, null, 'Pressure sweeps a step (red black); fewer: cheaper and squashier')
-  slider('Packing', 'packing', 0, 0.5, 0.01, null, 'The share of a cell\'s crowding the grid pushes out a step, holding the bulk at Relax\'s packing (17.5 particles a cell)')
+  slider('Packing', 'packing', 0, 2, 0.01, null, 'The share of a cell\'s crowding the grid pushes out a step, holding the bulk at Relax\'s packing (17.5 particles a cell)')
   select('Pull', 'suck', [[true, 'both ways'], [false, 'out only']], null)
   slider('Band near', 'bandNear', 0.25, 2, 0.05, null, 'The band\'s near pressure, of Relax\'s: the stickiness and the beading of the surface')
+  slider('Pot bulk', 'potBulk', 0, 4, 0.25, null, 'The lava in the pots this many cells under the floor (over the ceiling) may be bulk too; 0: every pot\'s lava relaxes')
   const help = document.querySelector('#help')
   function showMode () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
-    for (const k of ['band', 'flip', 'iters', 'packing', 'suck', 'bandNear']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
+    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
     for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
     for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
     controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
@@ -442,7 +449,7 @@ export async function start () {
 
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear } })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk } })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops })
