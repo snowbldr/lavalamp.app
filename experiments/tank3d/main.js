@@ -406,7 +406,31 @@ export async function start () {
   const reset = document.createElement('button')
   reset.textContent = 'Reset'
   reset.addEventListener('click', rebuild)
-  boxRow.append(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded'), toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view'), toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the pots'), toggle('Pause', 'paused'), reroll, reset)
+  // Share (Robert: "we need the share settings button so I can give you links"): every setting that
+  // differs from its default, as the ?name=value link the page already reads; copied, and put in the
+  // address bar so the tab's history keeps it. The names starting with _ are notes for the reader
+  // (particles, pixels, fps) and are ignored on load. Auto is always stated, since a bare
+  // ?resolution= turns it off
+  function shareLink () {
+    const q = new URLSearchParams()
+    for (const k of Object.keys(defaults)) {
+      if (k === 'paused' || (k !== 'auto' && opts[k] === defaults[k])) continue
+      if (k === 'theme' && !themes.some(t => t.name === opts.theme)) continue
+      q.set(k, typeof defaults[k] === 'boolean' ? (opts[k] ? '1' : '0') : String(opts[k]))
+    }
+    q.set('_particles', String(sim.n)); q.set('_px', canvas.width + 'x' + canvas.height); q.set('_fps', auto.fps.toFixed(0))
+    return location.origin + location.pathname + '?' + q
+  }
+  const share = document.createElement('button')
+  share.textContent = 'Share'
+  share.title = 'Copy a link to these settings (every setting that is not at its default), and put it in the address bar'
+  share.addEventListener('click', () => {
+    const link = shareLink()
+    history.replaceState(null, '', link)
+    const said = t => { share.textContent = t; setTimeout(() => { share.textContent = 'Share' }, 1500) }
+    navigator.clipboard.writeText(link).then(() => said('Copied'), () => said('In the address bar'))
+  })
+  boxRow.append(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded'), toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view'), toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the pots'), toggle('Pause', 'paused'), reroll, reset, share)
   panel.append(boxRow)
   heading('Pots')
   select('Layout', 'layout', [['noise', 'Noise'], ['grid', 'Grid'], ['random', 'Random (first)']], () => { rebuild(); showMode() })
