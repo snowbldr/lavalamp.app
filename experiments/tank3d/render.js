@@ -66,7 +66,22 @@ const WR = 1024.0;
 // tried first (field = max(sum, single * c)): it showed lone particles but not pairs to fours, and
 // put a bead on every particle of a blob's surface (voxels added outside blobs: 85% of their surface
 // voxels' count).
+// Robert again, after a hunt that blamed black beads on black: "violently cut up a hot blob and watch the
+// small particles disappear and reaapper as they recombine." Measured with the Debug view hidden pieces
+// (main.js hiddenScan) on 2128 sightings of pieces after violent cuts of hot blobs in Relax and 1734 in
+// FLIP N RELAX: 34 and 29 pieces the sim had with nothing in front of them were not drawn, 28 of the
+// Relax ones lone particles, and 90 and 57 more were specks under a third of a bead's area. Three causes,
+// each by the number: the density the bead faded by took in the glass's particles, so a droplet against
+// any wall (the back, the sides, the ceiling) had a density of 1.5 to 4 from the glass alone and no bead
+// (now the sim's LDENS, the lava alone: 34 to 16 and 29 to 14); a droplet with lava 1.5 to 2.45 spacings
+// off, too far to join it in the field, had a density of 0.1 to 0.5 from it and lost up to half its bead
+// (the fade now starts at DROP_FROM: 16 to 12, 14 to 13); and the bead was set at a particle in a voxel's
+// middle, where a lone bead peaked at 0.50 to 0.56 against the iso of 0.5, so where it sat in its voxel
+// tipped it under or left a speck (Drop floor, main.js dropFloor: its worst place still 10% over the iso: 12 to
+// 4 and 13 to 9, specks 77 to 30 and 41 to 19); of the Relax 4, two had footprints a nearer piece took and two
+// read big lava's field in their peak. All three on, two more cuts each: Relax 0 of 200, FLIP N RELAX 0 of 234.
 const DROP = 2.5;
+const DROP_FROM = 0.6;
 fn heatColor(u0: f32) -> vec3f {
   let u = clamp(u0, 0.0, 1.0);
   var a = array<f32, 5>(0.0, R.at.x, R.at.y, R.at.z, 1.0);
@@ -91,7 +106,7 @@ fn heatColor(u0: f32) -> vec3f {
     let isBulk = dsp.z == 1u && GF[dsp.y + i] > 0.5;
     col = select(select(vec3f(1.0, 0.3, 0.12), vec3f(0.15, 0.4, 1.0), isBulk), vec3f(0.2, 1.0, 0.35), mass > 1.0);
   }` : ''}
-  let dl = max(1.0 - F[prevAt.y + i] / DROP, 0.0);
+  let dl = clamp((DROP - F[prevAt.y + i]) / (DROP - DROP_FROM), 0.0, 1.0);
   let bead = 1.0 + R.at.w * dl * dl;
   let pr = (p.xyz - R.origin.xyz) / R.origin.w;
   let h = R.k.x * select(1.0, pow(mass, 1.0 / 3.0), mass > 1.0);
@@ -1130,7 +1145,8 @@ export function createRenderer (device, format) {
     state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, coarse2Tex, coarse3Tex, up2BG, up3BG, c2d, c3d, debug: null, sparse, parity: 0, sparseOK: false, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, coarse2Tex, coarse3Tex, smoothTex, blurA, blurB, ...bricks] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, 0]))
   }
-  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
+  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none), floor
+  // (Drop floor: a lone bead at its worst place in its voxel this share over the iso; 0 the old size),
   // smooth and blend (the blurs' radii, in spacings; 0 none)
   function setLook (o) {
     const s = state
@@ -1142,7 +1158,20 @@ export function createRenderer (device, format) {
     s.blur = [rS, rC]
     // a lone particle's field at the bead's radius, after the tent blur: the weight that lifts it to the iso
     const lone = x => { let t = 0; for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) { const q = ((x + a) ** 2 + b * b + c * c) / (h * h); if (q < 1) t += (2 - Math.abs(a)) * (2 - Math.abs(b)) * (2 - Math.abs(c)) * (1 - q) ** 3 } return t / 64 / norm }
-    const bead = o.beads > 0 ? Math.max(1, o.iso / lone(0.5 * o.beads * s.spacing / s.vox)) : 1
+    let bead = o.beads > 0 ? Math.max(1, o.iso / lone(0.5 * o.beads * s.spacing / s.vox)) : 1
+    // Drop floor (the droplets note above): a lone bead's highest voxel at its worst place in its voxel at least the
+    // iso times 1 + floor (the tent blur's field, a particle moved over a quarter of the voxel in eighths)
+    if (o.beads > 0 && o.floor > 0) {
+      const key = `${h} ${norm}`
+      if (s.worstKey !== key) {
+        const peak = (ox, oy, oz) => { let best = 0; for (let vx = -1; vx <= 1; vx++) for (let vy = -1; vy <= 1; vy++) for (let vz = -1; vz <= 1; vz++) { let t = 0; for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) { const q = ((vx + a - ox) ** 2 + (vy + b - oy) ** 2 + (vz + c - oz) ** 2) / (h * h); if (q < 1) t += (2 - Math.abs(a)) * (2 - Math.abs(b)) * (2 - Math.abs(c)) * (1 - q) ** 3 } best = Math.max(best, t) } return best / 64 / norm }
+        let worst = Infinity
+        for (let x = 0; x <= 0.5001; x += 0.125) for (let y = 0; y <= x + 1e-4; y += 0.125) for (let z = 0; z <= y + 1e-4; z += 0.125) worst = Math.min(worst, peak(x, y, z))
+        s.worst = worst; s.worstKey = key
+      }
+      bead = Math.max(bead, o.iso * (1 + o.floor) / s.worst)
+    }
+    s.bead = bead
     for (let k = 0; k < 3; k++) { const b = new ArrayBuffer(16); new Uint32Array(b)[0] = k; new Float32Array(b).set([rS, rC], 1); device.queue.writeBuffer(blurBufs[k], 0, b) }
     const rp = new ArrayBuffer(144)
     new Uint32Array(rp, 0, 4).set([s.rx, s.ry, s.rz, s.sim.n])
@@ -1293,5 +1322,5 @@ export function createRenderer (device, format) {
     a.unmap(); b.unmap(); a.destroy(); b.destroy()
     return { stats, counts, rx: s.rx, ry: s.ry, rz: s.rz }
   }
-  return { attach, buildField, drawView, readField, readDebug, get field () { return state && { rx: state.rx, ry: state.ry, rz: state.rz, vox: state.vox } } }
+  return { attach, buildField, drawView, readField, readDebug, get field () { return state && { rx: state.rx, ry: state.ry, rz: state.rz, vox: state.vox, bead: state.bead } } }
 }

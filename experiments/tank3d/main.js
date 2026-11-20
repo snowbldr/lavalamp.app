@@ -90,6 +90,10 @@ const defaults = {
   target: 35,
   handicap: 1, // for measuring: the draw done this many times over, a GPU this much slower at drawing
   beads: 1, // droplets drawn as beads however small (render.js DROP); 0: under four or five particles they vanished
+  // Drop floor (render.js setLook): a lone bead at its worst place in its voxel still this share over the iso, so
+  // where it sits never hides it (Robert: "watch the small particles disappear and reaapper as they recombine");
+  // 0 the bead as it was, crossing the iso at a voxel's middle (?dropFloor=0)
+  dropFloor: 0.1,
   roundDrops: 1, // Round droplets: droplets cut from the cubic through the voxels (render.js catmullRom, Robert: "do the small ones have to be so blocky?"); 0 the trilinear field, diamonds and slivers
   smooth: 1, // Normals in the panel: the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
   // The 2D lamp's Smooth and Blend (render.js BLUR_WGSL), radii in particle spacings: the field the
@@ -593,7 +597,7 @@ export async function start () {
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
-  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, floor: opts.dropFloor, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, skipLevels: opts.skipLevels, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
   let last = performance.now()
