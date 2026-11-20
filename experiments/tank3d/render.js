@@ -321,7 +321,9 @@ fn contrast() -> vec3f {
   return select(vec3f(0.0), vec3f(0.62), lum < 0.5);
 }
 
-struct Hit { ok: bool, t: f32, inside: bool, wall: bool }
+// pk: the highest local peak of the density the ray passed before its hit (or along all of it on a
+// miss), at world t pt: how near it came to lava it did not hit, for Anti-alias (fs); -1 none.
+struct Hit { ok: bool, t: f32, inside: bool, wall: bool, pk: f32, pt: f32 }
 fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
   let s = u.field.w;
   let iso = u.dims.w;
@@ -331,10 +333,14 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
   let cdim = vec3i(textureDimensions(coarseT));
   let inv = 1.0 / select(d, vec3f(1e-6), abs(d) < vec3f(1e-6));
   var h: Hit;
-  h.ok = false; h.wall = false; h.inside = false;
+  h.ok = false; h.wall = false; h.inside = false; h.pk = -1.0; h.pt = t0;
   if (dens(og) >= iso) { h.ok = true; h.t = t0; h.wall = true; return h; }
   var t = 0.0;
   var tPrev = 0.0;
+  // the last two samples (-1: none since the start or a skip) and the last one's t
+  var d0 = -1.0;
+  var d1 = -1.0;
+  var t1s = 0.0;
   for (var k = 0; k < 900; k++) {
     if (t > tEnd) { break; }
     let g = og + d * t;
@@ -345,11 +351,16 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
       // number of pixels high, 1255 on Robert's screen) has inv.y = +1e6 and the low face behind it, so
       // every skip was 0.02 voxels and the ray gave up before the lava: a dark line across the middle
       let tx = (select(bmin, bmin + block, inv > vec3f(0.0)) - g) * inv;
+      if (d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; }
+      d0 = -1.0; d1 = -1.0;
       tPrev = t;
       t += max(min(tx.x, min(tx.y, tx.z)), 0.0) + 0.02;
       continue;
     }
-    if (dens(g) >= iso) {
+    let dv = dens(g);
+    if (dv < d1 && d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; }
+    d0 = d1; d1 = dv; t1s = t;
+    if (dv >= iso) {
       var a = tPrev;
       var b = t;
       for (var j = 0; j < 7; j++) {
@@ -450,9 +461,67 @@ fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
   }
   return toDisplay(c);
 }
-@fragment fn fs(i: VO) -> @location(0) vec4f {
+// The lava at world point p, seen along d at ray distance t (gloss and depth shade by t); wall: shaded
+// flat on the front glass.
+fn lavaAt(p: vec3f, d: vec3f, t: f32, s: Span, wall: bool, front: bool) -> vec3f {
+  let gloss = select(1.0, clamp((t - s.t0) / (4.0 * u.field.w) - 0.25, 0.0, 1.0), front);
+  let col = shadeLava(p, d, select(vec3f(0.0), s.n0, wall && front), gloss);
+  // depth shade: toward the background with depth into the container
+  let into = clamp((t - max(s.t0, 0.0)) / u.cyl.y, 0.0, 1.0);
+  return mix(col, u.bg.rgb, u.mode.z * into);
+}
+// Anti-alias's edges. The march's cut is a pixel in or out, so a silhouette was stairs (Robert: "we need
+// some anti-aliasing somehow the choppy edge looks real bad"). How much of the pixel the lava covers,
+// from the field along the one ray: a ray that missed passed a peak of density pk under the iso, a
+// distance (iso - pk) / |grad| from the surface (the gradient across the ray, so at the front glass it
+// is the distance in the glass to the edge of the lava pressed on it); a ray that hit went through a
+// chord whose deepest point is (max - iso) / |grad| inside. Against the pixel's width at that depth, a
+// box filter: covered 0.5 + inside / width, or 0.5 - outside / width, so an edge is neither fattened nor
+// thinned, and only the pixels within half a pixel of a silhouette change. The same peak catches a near
+// blob's edge over a far one (the far one's hit drawn under it) and the edge of lava pressed on the glass.
+// Measured at Resolution 1 (2494x1221, Acid, the pool's top edge against white; the edge's place in each
+// column from its coverage, against its 21 px running mean, two loads): off 0.28 to 0.29 px RMS (stairs),
+// edges 0.13, eight rays at the edge pixels 0.13, FXAA on the image 0.18 to 0.20 (and softer inside);
+// about 5,200 of 3.0M pixels changed, a droplet's area within a pixel of eight rays'. The march's cost the
+// same within the noise of a GPU shared with another program (the least of four rounds of twelve draws:
+// off 6.8 ms, edges 7.1, eight rays 7.7; at 0.5 off 3.5, edges 3.5, eight rays 5.1). At Resolution 0.5
+// with Upscale smooth edges: off 0.22 to 0.23, edges 0.13 (with cubic 0.14), so the upscale stays.
+// Eight rays was the candidate for the best look, and it is no better than the coverage here (it only
+// redraws the pixels the coverage found, and averages hard cuts); kept as a choice.
+// G_MAX: the field's steepest |grad| near the iso, density per voxel, a bound for skipping the work where the
+// pixel is surely all lava or all not: measured at Detail medium 1.06 at Blob size 1 (0.78 at 1.7, 0.44 at
+// 3), and a voxel at Detail coarse is 1.5 times as wide, so its gradient per voxel is that much steeper.
+const G_MAX = 1.6;
+fn gradM(g: vec3f) -> vec3f {
+  let e = 0.5;
+  return vec3f(dens(g + vec3f(e, 0.0, 0.0)) - dens(g - vec3f(e, 0.0, 0.0)),
+    dens(g + vec3f(0.0, e, 0.0)) - dens(g - vec3f(0.0, e, 0.0)),
+    dens(g + vec3f(0.0, 0.0, e)) - dens(g - vec3f(0.0, 0.0, e))) / (2.0 * e);
+}
+// a pixel's width, in voxels, at ray distance t
+fn pixelAt(t: f32) -> f32 { return u.cyl.w * max(t, 1e-3) / u.field.w; }
+// the density's highest point along the ray near t, between lo and hi: a few halvings of a hill climb
+fn climb(o: vec3f, d: vec3f, t: f32, v: f32, lo: f32, hi: f32) -> vec2f {
+  var tm = t;
+  var m = v;
+  var st = 0.25 * u.field.w;
+  for (var k = 0; k < 3; k++) {
+    let ta = max(tm - st, lo);
+    let tb = min(tm + st, hi);
+    let a = dens(toGrid(o + d * ta));
+    let b = dens(toGrid(o + d * tb));
+    if (a > m) { m = a; tm = ta; }
+    if (b > m) { m = b; tm = tb; }
+    st *= 0.5;
+  }
+  return vec2f(tm, m);
+}
+fn toLin(c: vec3f) -> vec3f { return pow(max(c, vec3f(0.0)), vec3f(2.2)); }
+fn mixLin(a: vec3f, b: vec3f, k: f32) -> vec3f { return pow(max(mix(toLin(a), toLin(b), k), vec3f(0.0)), vec3f(1.0 / 2.2)); }
+// One ray: its colour, and in w whether Anti-alias found it near an edge (for the supersampled mode).
+fn trace(uv: vec2f, aa: bool) -> vec4f {
   let o = u.cam.xyz;
-  let d = normalize(u.fwd.xyz + i.uv.x * u.fwd.w * u.right.w * u.right.xyz + i.uv.y * u.fwd.w * u.up.xyz);
+  let d = normalize(u.fwd.xyz + uv.x * u.fwd.w * u.right.w * u.right.xyz + uv.y * u.fwd.w * u.up.xyz);
   let bg = u.bg.rgb;
   var col = bg;
   let s = container(o, d);
@@ -461,24 +530,86 @@ fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
   var t1 = 0.0;
   if (peek) {
     let b = boxSpan(o, d);
-    if (b.y <= max(b.x, 0.0)) { return vec4f(col, 1.0); }
+    if (b.y <= max(b.x, 0.0)) { return vec4f(col, 0.0); }
     t0 = max(b.x, 0.0); t1 = b.y;
     if (s.ok) { col = mix(bg, contrast(), clamp(0.1 + 0.8 * edgeAt(o + d * s.t1, s.k1), 0.0, 1.0) * u.bg.w); }
   } else {
-    if (!s.ok) { return vec4f(col, 1.0); }
+    if (!s.ok) { return vec4f(col, 0.0); }
     t0 = max(s.t0, 0.0); t1 = s.t1;
   }
+  let back = col;
   let h = march(o, d, t0, t1);
+  let front = !peek && s.t0 > 0.0;
+  let iso = u.dims.w;
+  let vs = u.field.w;
+  var edge = 0.0;
   if (h.ok) {
-    let front = !peek && s.t0 > 0.0;
-    let gloss = select(1.0, clamp((h.t - s.t0) / (4.0 * u.field.w) - 0.25, 0.0, 1.0), front);
-    col = shadeLava(o + d * h.t, d, select(vec3f(0.0), s.n0, h.wall && front), gloss);
-    // depth shade: toward the background with depth into the container
-    let into = clamp((h.t - max(s.t0, 0.0)) / u.cyl.y, 0.0, 1.0);
-    col = mix(col, bg, u.mode.z * into);
+    col = lavaAt(o + d * h.t, d, h.t, s, h.wall, front);
+    if (aa) {
+      // the chord from the hit: deep enough to cover the pixel for sure (by G_MAX), or out again
+      let w = pixelAt(h.t);
+      let deep = 0.5 * w * G_MAX;
+      var m = dens(toGrid(o + d * h.t));
+      var tm = h.t;
+      var tt = h.t;
+      var tOut = -1.0;
+      for (var k = 0; k < 12; k++) {
+        tt += 0.5 * vs;
+        if (tt > t1 || m - iso > deep) { break; }
+        let dv = dens(toGrid(o + d * tt));
+        if (dv > m) { m = dv; tm = tt; }
+        if (dv < iso) { tOut = tt; break; }
+      }
+      if (tOut > 0.0 && m - iso <= deep) {
+        let c = climb(o, d, tm, m, h.t, tOut);
+        var gr = gradM(toGrid(o + d * c.x));
+        gr -= dot(gr, d) * d;
+        let cov = clamp(0.5 + (c.y - iso) / max(length(gr), 1e-4) / w, 0.0, 1.0);
+        if (cov < 1.0) {
+          edge = 1.0;
+          var behind = back;
+          let h2 = march(o, d, tOut, t1);
+          if (h2.ok) { behind = lavaAt(o + d * h2.t, d, h2.t, s, false, front); }
+          col = mixLin(behind, col, cov);
+        }
+      }
+    }
+  }
+  if (aa && h.pk > 0.0) {
+    // a peak passed before the hit (or on a miss): lava within half a pixel, drawn over by its share
+    let w = pixelAt(h.pt);
+    if (iso - h.pk < w * G_MAX) {
+      let c = climb(o, d, h.pt, h.pk, t0, select(t1, h.t, h.ok));
+      var gr = gradM(toGrid(o + d * c.x));
+      gr -= dot(gr, d) * d;
+      let gl = max(length(gr), 1e-4);
+      let out = (iso - c.y) / gl;
+      let cov = clamp(0.5 - out / w, 0.0, 1.0);
+      if (cov > 0.0) {
+        edge = 1.0;
+        // shaded on the surface across from the peak; at the glass (a peak at the ray's start), flat on it
+        let wall = front && c.x <= t0 + 0.01 * vs;
+        let p = o + d * c.x + gr / gl * max(out, 0.0) * vs;
+        col = mixLin(col, lavaAt(p, d, c.x, s, wall, front), cov);
+      }
+    }
   }
   if (peek && s.ok && s.t0 > 0.0) { col = mix(col, contrast(), 0.6 * edgeAt(o + d * s.t0, s.k0) * u.bg.w); }
-  return vec4f(col, 1.0);
+  return vec4f(col, edge);
+}
+// Supersampled edges: the pixels Anti-alias found on an edge marched again at eight places in the pixel
+// (the 8x MSAA pattern), each a hard cut, averaged in linear light.
+const SS = array<vec2f, 8>(vec2f(1.0, -3.0), vec2f(-1.0, 3.0), vec2f(5.0, 1.0), vec2f(-3.0, -5.0),
+  vec2f(-5.0, 5.0), vec2f(-7.0, -1.0), vec2f(3.0, 7.0), vec2f(7.0, -7.0));
+@fragment fn fs(i: VO) -> @location(0) vec4f {
+  let mode = u.fbox0.w;
+  let c = trace(i.uv, mode > 0.5);
+  if (mode < 1.5 || c.w < 0.5) { return vec4f(c.rgb, 1.0); }
+  // one pixel in uv is 2 / the target's height (and width, the same over aspect)
+  let px = vec2f(2.0 / (u.fbox1.w * u.right.w), 2.0 / u.fbox1.w);
+  var acc = vec3f(0.0);
+  for (var k = 0; k < 8; k++) { acc += toLin(trace(i.uv + SS[k] / 16.0 * px, false).rgb); }
+  return vec4f(pow(acc / 8.0, vec3f(1.0 / 2.2)), 1.0);
 }
 `
 
@@ -493,7 +624,7 @@ const kernelVolume = h => 4 * Math.PI * h ** 3 * 16 / 315
 // smooth already, and the cubic kept the highlights crisp), but the silhouettes came out in stairs two
 // screen pixels wide, since the march's edge is a pixel in or out; FXAA on the small image took the
 // stairs out (268-tank3d-resolution-0.5 against -0.5-bilinear) and is the default. 1 draws straight
-// to the screen as before, no extra pass.
+// to the screen as before, no extra pass, unless Anti-alias is FXAA (then this pass at scale 1).
 const UPSCALE_WGSL = /* wgsl */`
 struct UP { dst: vec2f, mode: f32, pad: f32 }
 @group(0) @binding(0) var<uniform> P: UP;
@@ -659,26 +790,32 @@ export function createRenderer (device, format) {
     pass.end()
   }
   // c: { pos, fwd, right, up, tanHalf, aspect }; o: iso, bg {r, g, b}, wall, spec, rim, diffuse,
-  // edge, peek, depthShade, upscale (0 bilinear, 1 cubic); geo: geometry.js; size: the view's
+  // edge, peek, depthShade, upscale (0 bilinear, 1 cubic, 2 smooth edges), aa (Anti-alias) and aaWidth; geo: geometry.js; size: the view's
   // { w, h } and the march's scale of it (Resolution)
   function drawView (encoder, view, c, o, geo, passes = () => ({}), size = null) {
     const s = state
+    // Anti-alias: 1 edges and 2 supersampled edges in the march; 3 FXAA on the march's image, at
+    // Resolution 1 too (drawn through the upscale's pass at scale 1)
+    const aa = o.aa || 0
+    const fxaa = aa === 3
+    const scaled = size && (size.scale < 1 || fxaa)
+    const tw = scaled ? Math.max(1, Math.round(size.w * size.scale)) : (size ? size.w : 1)
+    const th = scaled ? Math.max(1, Math.round(size.h * size.scale)) : (size ? size.h : 1)
     const uf = new Float32Array(18 * 4)
     uf.set([...c.pos, 0, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, 0,
       ...s.origin, s.vox, s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
       o.spec, o.rim, o.diffuse, o.edge,
       geo.kindId, o.peek ? 1 : 0, o.depthShade, geo.radius || 0,
-      geo.kind === 'cylinder' ? geo.height : geo.ceilMax - geo.floorMin, geo.depthSpan, o.smooth || 0, 0,
-      ...s.origin, 0, ...s.origin.map((v, i) => v + [s.rx, s.ry, s.rz][i] * s.vox), 0])
+      geo.kind === 'cylinder' ? geo.height : geo.ceilMax - geo.floorMin, geo.depthSpan, o.smooth || 0, 2 * c.tanHalf / th * (o.aaWidth || 1),
+      ...s.origin, aa === 1 || aa === 2 ? aa : 0, ...s.origin.map((v, i) => v + [s.rx, s.ry, s.rz][i] * s.vox), th])
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
     device.queue.writeBuffer(viewBuf, 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
-    const scaled = size && size.scale < 1
     let target = view
     if (scaled) {
-      const w = Math.max(1, Math.round(size.w * size.scale))
-      const h = Math.max(1, Math.round(size.h * size.scale))
+      const w = tw
+      const h = th
       if (!low || low.w !== w || low.h !== h) {
         if (low) low.tex.destroy()
         const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING })
@@ -686,7 +823,7 @@ export function createRenderer (device, format) {
         low.bg = device.createBindGroup({ layout: upPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: upBuf } }, { binding: 1, resource: low.view }, { binding: 2, resource: sampler }] })
       }
       target = low.view
-      device.queue.writeBuffer(upBuf, 0, new Float32Array([size.w, size.h, o.upscale || 0, 0]))
+      device.queue.writeBuffer(upBuf, 0, new Float32Array([size.w, size.h, fxaa ? 2 : o.upscale || 0, 0]))
     }
     const rpass = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', storeOp: 'store', clearValue: bg }], ...passes('march') })
     rpass.setPipeline(marchPipe); rpass.setBindGroup(0, s.blur[1] > 0 ? s.marchSmoothBG : s.marchBG)

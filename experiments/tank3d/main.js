@@ -79,6 +79,12 @@ const defaults = {
   // does in 2D.
   resolution: 1,
   upscale: 2,
+  // Anti-alias (render.js trace). Robert: "we need some anti-aliasing somehow the choppy edge looks real
+  // bad". 0 off (the march's hard cut, stairs at Resolution 1), 1 edges (each edge pixel's coverage from the
+  // field along its one ray: the smoothest edge measured, about free), 2 supersampled (those pixels marched
+  // eight times: no smoother, a millisecond more), 3 FXAA (the upscale's, at Resolution 1 too: softer)
+  aa: 1,
+  aaWidth: 1, // the edges' filter, in pixels
   auto: true,
   target: 35,
   handicap: 1, // for measuring: the draw done this many times over, a GPU this much slower at drawing
@@ -358,6 +364,7 @@ export async function start () {
   heading('Quality')
   slider('Resolution', 'resolution', 0.25, 1, 0.05, () => byHand('resolution'), 'The lava drawn at this share of the screen\'s pixels, then scaled up: 0.5 is a quarter of the pixels and about a quarter of the march')
   select('Upscale', 'upscale', [[0, 'bilinear'], [1, 'cubic'], [2, 'smooth edges']])
+  select('Anti-alias', 'aa', [[0, 'off'], [1, 'edges'], [2, 'supersampled'], [3, 'FXAA']])
   slider('Target', 'target', 15, 120, 1, null, 'Auto quality\'s frame rate, frames a second')
   const autoRow = document.createElement('div')
   autoRow.className = 'modes'
@@ -416,7 +423,7 @@ export async function start () {
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
-  const viewOpts = () => ({ upscale: opts.upscale, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
+  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
   let last = performance.now()
   let frame = 0
   let running = true
@@ -479,7 +486,7 @@ export async function start () {
           const ms = Number(q[2 * k + 1] - q[2 * k]) / 1e6
           if (ms >= 0 && ms < 1000) timing.pass[p] = timing.pass[p] * 0.9 + ms * 0.1
         })
-        if (opts.resolution >= 1) timing.pass.upscale = 0
+        if (opts.resolution >= 1 && opts.aa !== 3) timing.pass.upscale = 0
         readBuf.unmap()
         readBusy = false
       }).catch(() => { readBusy = false })
@@ -562,7 +569,8 @@ export async function start () {
     const k = opts.handicap
     const march = k * timing.pass.march * (r.resolution / opts.resolution) ** 2 * dt * g
     const field = k * (timing.pass.splat + timing.pass.field) * dt ** 3 * g ** 3
-    const up = r.resolution < 1 ? k * (opts.resolution < 1 ? timing.pass.upscale : 0.5) : 0
+    const pass = s => s < 1 || opts.aa === 3 // Anti-alias FXAA draws through the upscale at 1 too
+    const up = pass(r.resolution) ? k * (pass(opts.resolution) ? timing.pass.upscale : 0.5) : 0
     return { step: step * g ** 3, draw: march + field + up }
   }
   const stepsPerSecond = fps => Math.min(opts.pace * 60, 3 * fps)
@@ -772,7 +780,7 @@ export async function start () {
       await readBuf.mapAsync(GPUMapMode.READ)
       const q = new BigInt64Array(readBuf.getMappedRange())
       const ms = p => { const k = PHASES.indexOf(p); return Number(q[2 * k + 1] - q[2 * k]) / 1e6 }
-      runs.field.push(ms('splat') + ms('field')); runs.march.push(ms('march')); runs.upscale.push(opts.resolution < 1 ? ms('upscale') : 0)
+      runs.field.push(ms('splat') + ms('field')); runs.march.push(ms('march')); runs.upscale.push(opts.resolution < 1 || opts.aa === 3 ? ms('upscale') : 0)
       readBuf.unmap()
     }
     tex.destroy()
@@ -919,9 +927,9 @@ export async function start () {
     return { n: s.n, potParticles: s.potParticles, nFloor: s.layout.nFloor, nCeil: s.layout.nCeil, grid: s.layout.grid, fired: s.fired.slice(), wallMs: Math.round(wall), gpuMsPerStep: +(stepMs / (seconds * 60)).toFixed(2), samples }
   }
 
-  // A frame as a JPEG data URL, drawn into a texture and read back (for screenshots when the page is
+  // A frame as a JPEG data URL (type: image/png for measuring), drawn into a texture and read back (for screenshots when the page is
   // not on screen).
-  async function capture (quality = 0.9) {
+  async function capture (quality = 0.9, type = 'image/jpeg') {
     const w = canvas.width
     const h = canvas.height
     const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC })
@@ -945,7 +953,7 @@ export async function start () {
     const c2 = document.createElement('canvas')
     c2.width = w; c2.height = h
     c2.getContext('2d').putImageData(img, 0, 0)
-    return c2.toDataURL('image/jpeg', quality)
+    return c2.toDataURL(type, quality)
   }
 
   window.tank3d = {
