@@ -120,6 +120,13 @@ const defaults = {
   fastGrid: HYBRID_DEFAULTS.fast,
   bandBy: HYBRID_DEFAULTS.bandBy,
   potBulk: HYBRID_DEFAULTS.potBulk,
+  // Merge (sim.js; Robert: "Variable size particles"): the bulk deep in the pool and the big blobs
+  // merged mergeRatio particles to one, at least mergeDepth + 2 cells from the band, split back at
+  // mergeDepth (the fast grid only)
+  merge: HYBRID_DEFAULTS.merge,
+  mergeRatio: HYBRID_DEFAULTS.ratio,
+  mergeDepth: HYBRID_DEFAULTS.mergeDepth,
+  mergeHeat: HYBRID_DEFAULTS.mergeHeat, // the most a merging particle's temperature may differ from its group's first, of gravity
   paused: false
 }
 
@@ -412,12 +419,16 @@ export async function start () {
   select('Pull', 'suck', [[true, 'both ways'], [false, 'out only']], null)
   slider('Band near', 'bandNear', 0.25, 2, 0.05, null, 'The band\'s near pressure, of Relax\'s: the stickiness and the beading of the surface')
   slider('Pot bulk', 'potBulk', 0, 4, 0.25, null, 'The lava in the pots this many cells under the floor (over the ceiling) may be bulk too; 0: every pot\'s lava relaxes')
+  select('Merge', 'merge', [[false, 'off'], [true, 'on']], null)
+  select('Ratio', 'mergeRatio', [[2, '2 to 1'], [4, '4 to 1'], [8, '8 to 1']], null)
+  slider('Merge depth', 'mergeDepth', 0, 4, 1, null, 'Merge: particles merge this many cells and two more from the surface band, and split back at this many; deeper keeps more of the lava full size')
+  slider('Merge heat', 'mergeHeat', 0, 0.5, 0.01, null, 'Merge: only lava this close in temperature (of gravity, the temperature that floats) merges, so a hot thread rising through the pool keeps its lift')
   const help = document.querySelector('#help')
   function showMode () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
-    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
+    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
     for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
     for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
     controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
@@ -449,7 +460,7 @@ export async function start () {
 
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk } })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat } })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops })
@@ -842,12 +853,19 @@ export async function start () {
   // surface joins about that close). For each: its size, middle, lowest point above the floor under
   // it (free when over two spacings: pinched off the pool, rising or falling), top, z extent and mean
   // temperature (buoyant when over gravity: rising).
-  function piecesOf (p, n) {
-    const link = 1.5 * SPACING
+  // mass (sim.readMass): a merged particle counts as the lava it carries, and joins as far as its
+  // footprint reaches (1.5 spacings times the cube root of its mass)
+  function piecesOf (p, n, mass = null) {
+    let big = 1
+    if (mass) for (let i = 0; i < n; i++) big = Math.max(big, mass[i])
+    const reachOf = i => mass && mass[i] > 1 ? Math.cbrt(mass[i]) : 1
+    const link = 1.5 * SPACING * Math.cbrt(big)
+    const base = 1.5 * SPACING
     const free = []
     for (let i = 0; i < n; i++) {
       const y = p[4 * i + 1]; const z = p[4 * i + 2]
       if (y < geo.floorAt(z) - 0.5 || y > geo.ceilAt(z) + 0.5) continue
+      if (mass && !(mass[i] > 0)) continue
       free.push(i)
     }
     const parent = new Int32Array(free.length).map((_, k) => k)
@@ -861,7 +879,6 @@ export async function start () {
       if (!list) cells.set(kk, list = [])
       list.push(k)
     })
-    const l2 = link * link
     free.forEach((i, k) => {
       const c = [0, 1, 2].map(j => Math.floor(p[4 * i + j] / link))
       for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
@@ -871,7 +888,8 @@ export async function start () {
           if (m <= k) continue
           const j = free[m]
           const dx = p[4 * i] - p[4 * j]; const dy = p[4 * i + 1] - p[4 * j + 1]; const dz = p[4 * i + 2] - p[4 * j + 2]
-          if (dx * dx + dy * dy + dz * dz < l2) { const ra = find(k); const rb = find(m); if (ra !== rb) parent[ra] = rb }
+          const l = base * Math.max(reachOf(i), reachOf(j))
+          if (dx * dx + dy * dy + dz * dz < l * l) { const ra = find(k); const rb = find(m); if (ra !== rb) parent[ra] = rb }
         }
       }
     })
@@ -881,7 +899,8 @@ export async function start () {
       let g = groups.get(r)
       if (!g) groups.set(r, g = { n: 0, x: 0, y: 0, z: 0, t: 0, lift: Infinity, top: -Infinity, z0: Infinity, z1: -Infinity, x0: Infinity, x1: -Infinity })
       const x = p[4 * i]; const y = p[4 * i + 1]; const z = p[4 * i + 2]
-      g.n++; g.x += x; g.y += y; g.z += z; g.t += p[4 * i + 3]
+      const m = mass ? mass[i] : 1
+      g.n += m; g.x += x * m; g.y += y * m; g.z += z * m; g.t += p[4 * i + 3] * m
       g.lift = Math.min(g.lift, y - geo.floorAt(z)); g.top = Math.max(g.top, y)
       g.z0 = Math.min(g.z0, z); g.z1 = Math.max(g.z1, z); g.x0 = Math.min(g.x0, x); g.x1 = Math.max(g.x1, x)
     })
@@ -924,7 +943,8 @@ export async function start () {
       const dt = c.time - prev.time
       prev = c
       const p = await s.read()
-      const pc = piecesOf(p, s.n)
+      const mass = s.readMass ? await s.readMass() : null
+      const pc = piecesOf(p, s.n, mass)
       const h = await hidden()
       const rising = pc.pieces.filter(q => q.lift > 2 * SPACING && q.t > g)
       const atMiddle = pc.pieces.filter(q => q.lift > 2 * SPACING && q.top >= mid)
@@ -940,7 +960,7 @@ export async function start () {
         t: +c.time.toFixed(1),
         // per lava minute: heat (temperature units) in by the pots, the floor, out by chilling, cooling; particles out of and into the bottles and the pots
         perMin: { potHeat: Math.round(d[0] / 4 / dt * 60), floorHeat: Math.round(d[1] / 4 / dt * 60), chill: Math.round(d[2] / 4 / dt * 60), cool: Math.round(d[3] / 4 / dt * 60), bottleOut: Math.round(d[4] / dt * 60), bottleIn: Math.round(d[5] / dt * 60), potOut: Math.round(d[6] / dt * 60), potIn: Math.round(d[7] / dt * 60), fallDown: Math.round(d[8] / dt * 60), fallUp: Math.round(d[9] / dt * 60), riseUp: Math.round(d[10] / dt * 60), riseDown: Math.round(d[11] / dt * 60) },
-        meanT: Math.round(Array.from({ length: s.n }, (_, i) => p[4 * i + 3]).reduce((a, b) => a + b, 0) / s.n),
+        meanT: Math.round(Array.from({ length: s.n }, (_, i) => p[4 * i + 3] * (mass ? mass[i] : 1)).reduce((a, b) => a + b, 0) / s.n), // by mass (a merged particle carries its lava, a free slot none)
         inBottles: (() => { let k = 0; for (let i = 0; i < s.n; i++) if (p[4 * i + 1] > geo.ceilAt(p[4 * i + 2]) + 0.5) k++; return k })(),
         freePieces: fr.length,
         freeLava,

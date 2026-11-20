@@ -68,13 +68,17 @@ fn heatColor(u0: f32) -> vec3f {
 @compute @workgroup_size(64) fn splat(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if (i >= R.dims.w) { return; }
+  // Merge (sim.js): a merged particle drawn as its mass, the footprint the cube root of it wider at
+  // the same peak, so its field holds the volume its lava held; a free slot is not drawn
+  var mass = 1.0;
+  if (prevAt.z > 0u) { mass = F[prevAt.z + i]; if (mass <= 0.0) { return; } }
   let p = mix(V[prevAt.x + i], V[i], R.k.z);
   let u = round(p.w * R.k.w * 2047.0) / 2047.0;
   let col = heatColor(u);
   let dl = max(1.0 - F[prevAt.y + i] / DROP, 0.0);
   let bead = 1.0 + R.at.w * dl * dl;
   let pr = (p.xyz - R.origin.xyz) / R.origin.w;
-  let h = R.k.x;
+  let h = R.k.x * select(1.0, pow(mass, 1.0 / 3.0), mass > 1.0);
   let dimsI = vec3i(R.dims.xyz);
   let lo = max(vec3i(ceil(pr - 0.5 - h)), vec3i(0));
   let hi = min(vec3i(floor(pr - 0.5 + h)), dimsI - vec3i(1));
@@ -849,7 +853,7 @@ export function createRenderer (device, format) {
     const marchBG = marchWith(fieldTex)
     const marchSmoothBG = marchWith(smoothTex)
     state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB] }
-    device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, 0, 0]))
+    device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, 0]))
   }
   // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
   // smooth and blend (the blurs' radii, in spacings; 0 none)
