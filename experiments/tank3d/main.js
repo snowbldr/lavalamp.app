@@ -17,18 +17,28 @@ import { buildGeometry, inView, SPACING } from './geometry.js'
 import { layoutPots, layoutGrid, layoutNoise, NOISE_DRAWS } from './pots.js'
 
 const FRAME = 1 / 60
+const ROOM_DEFAULT = 1.1
 
 const defaults = {
   container: 'tank', // tank or cylinder
   depth: 0.25, // the tank's depth, of the screen's height
   fov: 36, // vertical, degrees: the camera is (height / 2) / tan(18 degrees) = 1.54 heights in front of the glass
+  cylFov: 24, // the cylinder's own (geometry.js): 36 put the near glass a third as far as the far glass, the lava there in the face
   grain: 100, // particle spacings across the screen's height (the cylinder's height)
   // the lava lying on the floor at the start, of the height, over the full floor pots. 0.16 first: in the
   // rectangular tank the floor is 0.08 of the height under the screen's edge at the glass, and the pool
   // showed as a sliver along the bottom
   pool: 0.2,
   eye: 0, // Eye height (geometry.js): the camera's height, of the screen's; 0.5 centred, 0 (Robert's pick) level with its bottom edge (no lava hidden under the view in Fit)
-  under: 2, // Fit: the floor this many spacings under the screen's bottom edge, the pool that much deeper (geometry.js); 0: the pots' rims showed as notches along the bottom
+  under: 2, // Fit: the floor this many spacings under the screen's bottom edge, the pool that much deeper (geometry.js); 0: the pots' rims showed as notches along the bottom. The cylinder: its straight part this far past the screen's edges before the taper
+  // The cylinder's lamp profile (geometry.js): a frustum under the screen and one over it, Taper height
+  // tall and narrowing to Taper end, both of the diameter (Robert: "a good 1/3 the diameter"; the end
+  // 0.6 Claude's pick); Taper height 0 the plain cylinder. Room: the cylinder that many times its size
+  // in spacings, the camera as far back again, so the glass frames the screen as before over more
+  // spacings and a pot is a smaller share of it (Robert: "maybe we need like a biigger room?"); 1 the size before
+  taper: 0.33,
+  taperEnd: 0.6,
+  room: ROOM_DEFAULT,
   round: false, // the pots revolved (round) instead of extruded
   // The pots and bottles: noise (pots.js layoutNoise; Robert: "the grid is too regular. we should make
   // it look more like random noise isntead of a grid"), count of them over the floor's x by z as blue
@@ -219,7 +229,7 @@ export async function start () {
   let spinAngle = 0
   let hiddenNow = null
   const aspect = () => canvas.width / canvas.height
-  function attachField () { renderer.attach(sim, SPACING, opts.detail, opts.peek ? sim.grid : geo.box) }
+  function attachField () { renderer.attach(sim, SPACING, opts.detail, opts.peek ? sim.grid : geo.viewBox || geo.box) }
   function rebuild () {
     if (sim) sim.destroy()
     geo = buildGeometry(opts, aspect())
@@ -393,10 +403,14 @@ export async function start () {
   select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() })
   slider('Depth z', 'depth', 0.03, 1, 0.01, rebuild, 'The tank\'s depth (z) as a share of the screen\'s height')
   slider('FOV', 'fov', 20, 60, 1, rebuild, 'Vertical field of view, degrees; the z = 0 glass always fills the screen')
+  slider('Cylinder FOV', 'cylFov', 10, 60, 1, rebuild, 'The cylinder\'s vertical field of view, degrees (?cylFov=): narrower, the camera farther back and the cylinder wider, so the glass still frames the screen and the near lava is less magnified against the far (36: the near glass a third as far as the far glass, 24: half)')
   slider('Eye height', 'eye', 0, 1, 0.05, rebuild, 'The camera\'s height, of the screen\'s (the tank): 0.5 centred; lower, the view\'s bottom flattens (0: level, so in Fit no lava hides under the view) and the top steepens; the screen still fills the view')
   slider('Grain', 'grain', 40, 160, 1, () => { byHand('grain'); rebuild() }, 'Particle spacings across the screen\'s height')
-  slider('Pool', 'pool', 0.02, 0.5, 0.01, rebuild, 'Lava on the floor at the start, of the height')
+  slider('Pool', 'pool', 0.02, 0.5, 0.01, rebuild, 'Lava on the floor at the start, of the height (over the screen\'s bottom edge: the cylinder\'s frustum under the screen is full, then this much more)')
   slider('Spin rpm', 'spin', 0, 6, 0.05, null, 'The cylinder\'s turn (the camera goes round, the lava does not)')
+  slider('Room', 'room', 0.6, 2, 0.05, rebuild, 'The cylinder\'s size in particle spacings, times today\'s (1), the camera as far back again: the glass frames the screen the same over more spacings, the pots (Pot lava particles each) a smaller share of it, the particles Room cubed times as many (?room=)')
+  slider('Taper height', 'taper', 0, 0.6, 0.01, rebuild, 'The lamp profile\'s frustums under and over the screen, each this share of the cylinder\'s diameter tall; out of the front view, Peek shows them; 0 the plain cylinder (?taper=)')
+  slider('Taper end', 'taperEnd', 0.2, 1, 0.01, rebuild, 'The floor\'s and the ceiling\'s width at the frustums\' ends, of the cylinder\'s diameter; the pots and the bottles laid out in them (?taperEnd=)')
   slider('Seed', 'seed', 1, 999, 1, rebuild, 'The pots\' layout and the lava\'s start')
   const countRow = document.createElement('div')
   countRow.className = 'count'
@@ -561,7 +575,8 @@ export async function start () {
   function showMode () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
-    controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
+    for (const k of ['spin', 'room', 'taper', 'taperEnd', 'cylFov']) controls[k].row.style.display = opts.container === 'cylinder' ? '' : 'none'
+    controls.fov.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat', 'calm', 'calmSpeed', 'calmShear', 'calmThick', 'calmReach', 'calmLead', 'tier', 'tierDepth', 'walks', 'skin', 'bandIters']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
     for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
     for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'

@@ -427,6 +427,7 @@ struct U {
   fbox0: vec4f, fbox1: vec4f, // the field's box, for Peek
   pl: array<vec4f, 6>,
   ext: vec4f,     // x: Skip levels (1 the 4 voxel blocks alone, 2 and 8, 3 and 16)
+  lamp: vec4f,    // the cylinder's lamp profile (geometry.js): floor y, ceiling y, end radius, taper height
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var fieldT: texture_3d<f32>;
@@ -476,12 +477,67 @@ fn tankSpan(o: vec3f, d: vec3f) -> Span {
   s.ok = s.t1 > max(s.t0, 0.0);
   return s;
 }
-// The cylinder: the side about the y axis, between its floor and its top.
+// The cylinder: the side about the y axis, between its floor and its top; tapered (geometry.js, the
+// lamp profile), the glass's radius at height y, and how far a point is outside it (a convex
+// function along any ray, the profile being a convex solid).
+fn lampR(y: f32) -> f32 {
+  let T = u.lamp.w;
+  if (T <= 0.0) { return u.mode.w; }
+  let past = clamp(max(u.lamp.x + T - y, y - (u.lamp.y - T)), 0.0, T);
+  return u.mode.w - (u.mode.w - u.lamp.z) / T * past;
+}
+fn lampOut(o: vec3f, d: vec3f, t: f32) -> f32 { let p = o + d * t; return length(p.xz) - lampR(p.y); }
+// the glass's outward normal at p (on the side or a frustum)
+fn lampNormal(p: vec3f) -> vec3f {
+  let T = u.lamp.w;
+  let rad = vec3f(p.x, 0.0, p.z) / max(length(p.xz), 1e-4);
+  if (T <= 0.0) { return rad; }
+  let k = (u.mode.w - u.lamp.z) / T;
+  if (p.y < u.lamp.x + T) { return normalize(rad - vec3f(0.0, k, 0.0)); }
+  if (p.y > u.lamp.y - T) { return normalize(rad + vec3f(0.0, k, 0.0)); }
+  return rad;
+}
 fn cylSpan(o: vec3f, d: vec3f) -> Span {
+  var s = cylSpan0(o, d);
+  if (!s.ok || u.lamp.w <= 0.0) { return s; }
+  // tapered: the straight cylinder's span bounds it; the frustums cut in from there. Outside the
+  // glass along the ray is convex in t, so: its least by a ternary search, then each crossing by
+  // bisection (only the frustums' rays need it, and only Peek sees those)
+  let tol = 1e-3 * u.mode.w;
+  var a = max(s.t0, 0.0);
+  var b = s.t1;
+  let inA = lampOut(o, d, a) <= tol;
+  let inB = lampOut(o, d, b) <= tol;
+  if (inA && inB) { return s; }
+  var lo = a;
+  var hi = b;
+  for (var i = 0; i < 28; i++) {
+    let m1 = mix(lo, hi, 0.382);
+    let m2 = mix(lo, hi, 0.618);
+    if (lampOut(o, d, m1) < lampOut(o, d, m2)) { hi = m2; } else { lo = m1; }
+  }
+  let tm = 0.5 * (lo + hi);
+  if (lampOut(o, d, tm) > tol) { s.ok = false; return s; }
+  if (!inA) {
+    var x0 = a; var x1 = tm;
+    for (var i = 0; i < 24; i++) { let m = 0.5 * (x0 + x1); if (lampOut(o, d, m) > 0.0) { x0 = m; } else { x1 = m; } }
+    s.t0 = x1; s.n0 = lampNormal(o + d * x1); s.k0 = 6;
+  }
+  if (!inB) {
+    var x0 = tm; var x1 = b;
+    for (var i = 0; i < 24; i++) { let m = 0.5 * (x0 + x1); if (lampOut(o, d, m) > 0.0) { x1 = m; } else { x0 = m; } }
+    s.t1 = x0; s.n1 = lampNormal(o + d * x0); s.k1 = 6;
+  }
+  s.ok = s.t1 > max(s.t0, 0.0);
+  return s;
+}
+// the straight cylinder, between the floor and the ceiling
+fn cylSpan0(o: vec3f, d: vec3f) -> Span {
   var s: Span;
   s.ok = false; s.k0 = -1; s.k1 = -1;
   let R = u.mode.w;
-  let H = u.cyl.x;
+  let F = u.lamp.x;
+  let H = u.lamp.y;
   let a = dot(d.xz, d.xz);
   let b = dot(o.xz, d.xz);
   let c = dot(o.xz, o.xz) - R * R;
@@ -497,13 +553,13 @@ fn cylSpan(o: vec3f, d: vec3f) -> Span {
     s.n1 = vec3f((o.xz + d.xz * t1).x, 0.0, (o.xz + d.xz * t1).y) / R; s.k1 = 6;
   } else if (c > 0.0) { return s; }
   if (abs(d.y) > 1e-9) {
-    let ta = (0.0 - o.y) / d.y;
+    let ta = (F - o.y) / d.y;
     let tb = (H - o.y) / d.y;
     let lo = min(ta, tb);
     let hi = max(ta, tb);
     if (lo > t0) { t0 = lo; s.n0 = vec3f(0.0, -sign(d.y), 0.0); s.k0 = 7; }
     if (hi < t1) { t1 = hi; s.n1 = vec3f(0.0, sign(d.y), 0.0); s.k1 = 7; }
-  } else if (o.y < 0.0 || o.y > H) { return s; }
+  } else if (o.y < F || o.y > H) { return s; }
   s.t0 = t0; s.t1 = t1;
   s.ok = t1 > max(t0, 0.0);
   return s;
@@ -522,8 +578,11 @@ fn edgeAt(p: vec3f, k: i32) -> f32 {
   let width = u.look.w * u.cyl.x;
   var a = 1e9;
   if (u.mode.x > 0.5) {
-    a = min(abs(p.y), abs(u.cyl.x - p.y));
-    if (k == 7) { a = u.mode.w - length(p.xz); }
+    // the rims: the floor's and the ceiling's, and where the frustums meet the straight part
+    let T = u.lamp.w;
+    a = min(abs(p.y - u.lamp.x), abs(u.lamp.y - p.y));
+    if (T > 0.0) { a = min(a, min(abs(p.y - u.lamp.x - T), abs(u.lamp.y - T - p.y))); }
+    if (k == 7) { a = select(u.mode.w, u.lamp.z, T > 0.0) - length(p.xz); }
   } else {
     for (var j = 0; j < 6; j++) {
       if (j == k) { continue; }
@@ -1060,7 +1119,7 @@ export function createRenderer (device, format) {
   const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const blurBufs = [0, 1, 2].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
-  const viewBuf = device.createBuffer({ size: 19 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  const viewBuf = device.createBuffer({ size: 20 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   let state = null
   // Debug view: its pipelines, made the first time a view is chosen (render.js DEBUG_WGSL); the
   // per field buffers in state.debug, made with them
@@ -1238,7 +1297,7 @@ export function createRenderer (device, format) {
     const scaled = size && (size.scale < 1 || fxaa)
     const tw = scaled ? Math.max(1, Math.round(size.w * size.scale)) : (size ? size.w : 1)
     const th = scaled ? Math.max(1, Math.round(size.h * size.scale)) : (size ? size.h : 1)
-    const uf = new Float32Array(19 * 4)
+    const uf = new Float32Array(20 * 4)
     uf.set([...c.pos, o.roundDrops ?? 1, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, c.shift || 0,
       ...s.origin, s.vox, s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
@@ -1248,6 +1307,7 @@ export function createRenderer (device, format) {
       ...s.origin, aa === 1 || aa === 2 ? aa : 0, ...s.origin.map((v, i) => v + [s.rx, s.ry, s.rz][i] * s.vox), th])
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
     uf.set([o.skipLevels ?? 3, 0, 0, 0], 72)
+    uf.set(geo.lamp || [0, geo.kind === 'cylinder' ? geo.height : 0, 0, 0], 76)
     device.queue.writeBuffer(viewBuf, 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
     let target = view

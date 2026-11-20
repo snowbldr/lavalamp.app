@@ -162,7 +162,8 @@ struct Params {
   calm: u32, calmSpeed: f32, calmShear: f32, calmThick: f32,
   deep: u32, tier: u32, tierDepth: f32, pad1: f32,
 }
-struct Geo { n: array<vec4f, 6>, t1: array<vec4f, 6>, t2: array<vec4f, 6>, lines: vec4f }
+// lamp: the cylinder's lamp profile (geometry.js): floor y, ceiling y, end radius, taper height (0: straight)
+struct Geo { n: array<vec4f, 6>, t1: array<vec4f, 6>, t2: array<vec4f, 6>, lines: vec4f, lamp: vec4f }
 struct Element { x: f32, z: f32, radius: f32, half: f32, heat: f32, glow: f32, halfZ: f32, pot: f32 }
 // mode 0: the pointer hovering (Calm merge's reach only, no push); reach: Calm merge splits within it (main.js touches)
 struct Touch { o: vec4f, d: vec4f, v: vec4f, mode: u32, strength: f32, heat: f32, reach: f32 }
@@ -179,6 +180,21 @@ struct World { el: array<Element, ${MAX_ELEMENTS}>, t: array<Touch, ${MAX_TOUCHE
 
 fn floorAt(z: f32) -> f32 { return G.lines.x + G.lines.y * z; }
 fn ceilAt(z: f32) -> f32 { return G.lines.z + G.lines.w * z; }
+// The cylinder's radius at height y (geometry.js radiusAt): cylR over the straight part, narrowing
+// over the taper to the end radius at the floor and the ceiling; and the taper's slope (radius lost a
+// unit of height) with its sign: -1 in the bottom frustum, 1 in the top, 0 on the straight part.
+fn taperSlope() -> f32 { return select(0.0, (P.cylR - G.lamp.z) / G.lamp.w, G.lamp.w > 0.0); }
+fn taperSide(y: f32) -> f32 {
+  if (G.lamp.w <= 0.0) { return 0.0; }
+  if (y < G.lamp.x + G.lamp.w) { return -1.0; }
+  if (y > G.lamp.y - G.lamp.w) { return 1.0; }
+  return 0.0;
+}
+fn cylRAt(y: f32) -> f32 {
+  if (G.lamp.w <= 0.0) { return P.cylR; }
+  let past = clamp(max(G.lamp.x + G.lamp.w - y, y - (G.lamp.y - G.lamp.w)), 0.0, G.lamp.w);
+  return P.cylR - taperSlope() * past;
+}
 ${POT_WGSL}
 
 fn POS(i: u32) -> u32 { return i; }
@@ -272,7 +288,8 @@ fn containSides(pIn: vec3f) -> vec3f {
   var p = pIn;
   if (P.kind > 0.5) {
     let rho = length(p.xz);
-    if (rho > P.cylR) { p = vec3f(p.x * P.cylR / rho, p.y, p.z * P.cylR / rho); }
+    let r = cylRAt(p.y);
+    if (rho > r) { p = vec3f(p.x * r / rho, p.y, p.z * r / rho); }
     return p;
   }
   for (var k = 0u; k < 6u; k++) {
@@ -310,7 +327,10 @@ fn containIn(i: u32, pIn: vec3f) -> vec3f {
 fn wallGap(p: vec3f) -> vec4f {
   if (P.kind > 0.5) {
     let rho = max(length(p.xz), 1e-4);
-    return vec4f(p.x / rho, 0.0, p.z / rho, P.cylR - rho);
+    // in a frustum the glass leans: its outward normal is out and down (the bottom) or up (the top)
+    let k = taperSide(p.y) * taperSlope();
+    let l = sqrt(1.0 + k * k);
+    return vec4f(p.x / rho / l, k / l, p.z / rho / l, (cylRAt(p.y) - rho) / l);
   }
   var best = vec4f(0.0, 0.0, 0.0, 1e9);
   for (var k = 0u; k < 6u; k++) {
@@ -394,26 +414,54 @@ fn glass(p: vec3f, pi: f32, ni: f32) -> GS {
     }
   }
   if (P.kind > 0.5) {
-    // the cylinder's side: the layer at radius cylR + s / 2, rows a spacing apart in y, points a
-    // spacing apart round it, every other row turned by half a step
+    // the cylinder's side: the layer half a spacing behind the glass, rows a spacing apart along the
+    // profile (from the floor's rim, so in y on the straight part), points a spacing apart round it,
+    // every other row turned by half a step. Straight (no taper): rows at y = j s, past the floor and
+    // the ceiling too, as before; tapered, only the rows on the glass, the floor's and the ceiling's
+    // layers covering the corners.
     let rho = length(p.xz);
-    let dx = P.cylR + 0.5 * s - rho;
-    if (dx < R && dx > 0.0) {
-      let Rl = P.cylR + 0.5 * s;
-      let nT = max(8.0, round(6.2831853 * Rl / s));
-      let dT = 6.2831853 / nT;
+    let k = taperSlope();
+    let l = sqrt(1.0 + k * k); // a frustum's slant a unit of height
+    let lHere = select(1.0, l, taperSide(p.y) != 0.0);
+    let dx = (cylRAt(p.y) - rho) / lHere + 0.5 * s;
+    if (dx < R + s && dx > 0.0) {
+      let T = G.lamp.w;
+      let lc = T * l; // a frustum's slant length
+      let ya = G.lamp.x + T;
+      let yb = G.lamp.y - T;
+      let total = 2.0 * lc + (yb - ya);
+      // the particle's place along the profile (its height's), and the reach either way
+      var u0 = p.y;
+      if (T > 0.0) { u0 = select(select(lc + (p.y - ya), lc + (yb - ya) + (p.y - yb) * l, p.y > yb), (p.y - G.lamp.x) * l, p.y < ya); }
+      let span = R + s;
       let phi = atan2(p.z, p.x);
-      let span = sqrt(R * R - dx * dx);
-      let aspan = span / Rl + dT;
-      let j0 = i32(floor((p.y - span) / s));
-      let j1 = i32(ceil((p.y + span) / s));
+      let j0 = i32(floor((u0 - span) / s));
+      let j1 = i32(ceil((u0 + span) / s));
       for (var j = j0; j <= j1; j++) {
+        let u = f32(j) * s;
+        // the row's point on the profile (radius, height) and its outward normal
+        var rr = P.cylR;
+        var y = u;
+        var nr = 1.0;
+        var ny = 0.0;
+        if (T > 0.0) {
+          if (u < -0.01 * s || u > total + 0.01 * s) { continue; }
+          if (u < lc) { rr = G.lamp.z + k * u / l; y = G.lamp.x + u / l; nr = 1.0 / l; ny = -k / l; }
+          else if (u > lc + (yb - ya)) { let w = u - lc - (yb - ya); rr = P.cylR - k * w / l; y = yb + w / l; nr = 1.0 / l; ny = k / l; }
+          else { y = ya + (u - lc); }
+        }
+        let Rl = rr + 0.5 * s * nr;
+        let yl = y + 0.5 * s * ny;
+        if (abs(yl - p.y) >= R) { continue; }
+        let nT = max(8.0, round(6.2831853 * Rl / s));
+        let dT = 6.2831853 / nT;
+        let aspan = sqrt(max(0.0, R * R - (yl - p.y) * (yl - p.y))) / max(Rl, s) + dT;
         let off = select(0.0, 0.5, (j & 1) != 0);
         let m0 = i32(floor((phi - aspan) / dT - off));
         let m1 = i32(ceil((phi + aspan) / dT - off));
         for (var m = m0; m <= m1; m++) {
           let th = (f32(m) + off) * dT;
-          glassPoint(&acc, p, vec3f(Rl * cos(th), f32(j) * s, Rl * sin(th)), pi, ni, dt2);
+          glassPoint(&acc, p, vec3f(Rl * cos(th), yl, Rl * sin(th)), pi, ni, dt2);
         }
       }
     }
@@ -1019,7 +1067,7 @@ fn staticCells(@builtin(global_invocation_id) id: vec3u) {
   if (k >= P.cells) { return; }
   let x = P.origin.xyz + (vec3f(cellAt(k)) + 0.5) * P.origin.w;
   var solid = false;
-  if (P.kind > 0.5) { solid = length(x.xz) > P.cylR; } else {
+  if (P.kind > 0.5) { solid = length(x.xz) > cylRAt(x.y); } else {
     for (var s = 0u; s < 6u; s++) { if (s == 2u || s == 3u) { continue; } if (dot(G.n[s].xyz, x) - G.n[s].w > 0.0) { solid = true; } }
   }
   var pot = false;
@@ -1768,7 +1816,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const homes = []
   const jit = () => (rnd() - 0.5) * 0.2 * spacing
   const insideTank = p => {
-    if (geo.kind === 'cylinder') { if (Math.hypot(p[0], p[2]) > geo.radius - 0.3 * spacing) return false } else {
+    if (geo.kind === 'cylinder') { if (Math.hypot(p[0], p[2]) > (geo.radiusAt ? geo.radiusAt(p[1]) : geo.radius) - 0.3 * spacing) return false } else {
       for (const k of [0, 1, 4, 5]) { const pl = geo.planes[k]; if (pl.n[0] * p[0] + pl.n[1] * p[1] + pl.n[2] * p[2] > pl.d - 0.3 * spacing) return false }
     }
     return p[1] > geo.floorAt(p[2]) + 0.3 * spacing && p[1] < geo.ceilAt(p[2])
@@ -1835,7 +1883,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     U: storage((4 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
     A: storage((cells + 1 + COUNTERS + 1) * 4),
     BOT: storage(MAX_POTS * POT_FLOATS * 4),
-    G: device.createBuffer({ size: 19 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+    G: device.createBuffer({ size: 20 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     GA: storage((8 * nodes + 2) * 4),
     GF: storage((20 * nodes + capacity + 1) * 4),
     NB: storage(nbCap * (MAXN + 1) * 4)
@@ -1854,9 +1902,10 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     homes.forEach((h, k) => { f[5 * capacity + k] = h })
     device.queue.writeBuffer(buffers.F, 0, f)
     device.queue.writeBuffer(buffers.BOT, 0, potTable(layout.pots))
-    const g = new Float32Array(19 * 4)
+    const g = new Float32Array(20 * 4)
     geo.planes.forEach((q, k) => { g.set([...q.n, q.d], 4 * k); g.set([...q.t1, 0], 24 + 4 * k); g.set([...q.t2, 0], 48 + 4 * k) })
     g.set(geo.lines, 72)
+    g.set(geo.lamp || [0, 0, 0, 0], 76)
     device.queue.writeBuffer(buffers.G, 0, g)
   }
 
