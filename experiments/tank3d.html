@@ -22,7 +22,16 @@
       body.light #help { color: rgba(0, 0, 0, 0.55); }
       #panel .head { margin-top: 4px; color: rgba(236, 236, 236, 0.5); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
       #panel .count { color: rgba(236, 236, 236, 0.7); font-variant-numeric: tabular-nums; line-height: 1.35; }
-      body.clean #panel, body.clean #readout, body.clean #help, body.clean #profile { display: none !important; }
+      #panel .head { cursor: pointer; user-select: none; }
+      #panel .head::before { content: '\25BE'; display: inline-block; width: 12px; }
+      #panel .head.shut::before { content: '\25B8'; }
+      #panel .head:hover { color: rgba(236, 236, 236, 0.85); }
+      #panel .folded { display: none !important; }
+      #panel .shutPanel { align-self: flex-end; padding: 0 7px; line-height: 18px; }
+      #openPanel { display: none; position: fixed; top: 12px; right: 12px; background: rgba(28, 26, 30, 0.8); color: #ececec; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 5px; padding: 3px 8px; font: inherit; cursor: pointer; }
+      body.nopanel #panel { display: none; }
+      body.nopanel #openPanel { display: block; }
+      body.clean #panel, body.clean #readout, body.clean #help, body.clean #profile, body.clean #openPanel { display: none !important; }
       #status { position: fixed; left: 50%; top: 40%; transform: translate(-50%); font-size: 15px; }
       @media (max-width: 560px) {
         #panel { top: auto; bottom: 12px; right: 12px; left: 12px; width: auto; max-height: 45vh; }

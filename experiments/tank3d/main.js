@@ -398,7 +398,41 @@ export async function start () {
     controls[key] = { row: b, set: show }
     return b
   }
-  const heading = text => { const h = document.createElement('div'); h.className = 'head'; h.textContent = text; panel.append(h) }
+  // The panel folds (Robert: "please make the settings groups collapsible, tehy're getting unwieldy
+  // and hard to use", "would also be nice to be able to close the settings"): a click on a heading
+  // folds its group, a shift click folds or opens them all, the x closes the panel and Settings
+  // opens it again. What is folded is remembered in this browser; the lamp runs the same without it.
+  // Folding is a class, not style.display, so it never fights the rows that show by Sim or Shape
+  const kept = (() => { try { return JSON.parse(localStorage.getItem('tank3d-panel')) || {} } catch { return {} } })()
+  const shut = new Set(kept.shut || [])
+  const keep = () => { try { localStorage.setItem('tank3d-panel', JSON.stringify({ shut: [...shut], closed: document.body.classList.contains('nopanel') })) } catch {} }
+  function fold () {
+    let folded = false
+    for (const el of panel.children) {
+      if (el.classList.contains('head')) { folded = shut.has(el.textContent); el.classList.toggle('shut', folded) } else if (!el.classList.contains('shutPanel')) el.classList.toggle('folded', folded)
+    }
+  }
+  new MutationObserver(fold).observe(panel, { childList: true })
+  const closePanel = on => { document.body.classList.toggle('nopanel', on); keep() }
+  const shutPanel = document.createElement('button')
+  shutPanel.className = 'shutPanel'; shutPanel.textContent = '×'; shutPanel.title = 'Close the settings (Settings, top right, opens them again; H hides everything)'
+  shutPanel.addEventListener('click', () => closePanel(true))
+  panel.append(shutPanel)
+  const openPanel = document.createElement('button')
+  openPanel.id = 'openPanel'; openPanel.textContent = 'Settings'
+  openPanel.addEventListener('click', () => closePanel(false))
+  document.body.append(openPanel)
+  if (kept.closed) document.body.classList.add('nopanel')
+  const heading = text => {
+    const h = document.createElement('div'); h.className = 'head'; h.textContent = text; h.title = 'Click to fold this group, shift click for all'
+    h.addEventListener('click', e => {
+      const names = e.shiftKey ? [...panel.querySelectorAll('.head')].map(x => x.textContent) : [text]
+      const to = !shut.has(text)
+      for (const n of names) to ? shut.add(n) : shut.delete(n)
+      keep(); fold()
+    })
+    panel.append(h)
+  }
   heading('Container')
   select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() })
   slider('Depth z', 'depth', 0.03, 1, 0.01, rebuild, 'The tank\'s depth (z) as a share of the screen\'s height')
