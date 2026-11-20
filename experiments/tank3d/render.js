@@ -341,7 +341,10 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
     let cv = vec3i(floor(g / block));
     if (all(cv >= vec3i(0)) && all(cv < cdim) && textureLoad(coarseT, cv, 0).x < iso) {
       let bmin = vec3f(cv) * block;
-      let tx = (select(bmin, bmin + block, d > vec3f(0.0)) - g) * inv;
+      // the far face by inv's sign, not d's: a ray with d.y exactly 0 (the middle row of a view an odd
+      // number of pixels high, 1255 on Robert's screen) has inv.y = +1e6 and the low face behind it, so
+      // every skip was 0.02 voxels and the ray gave up before the lava: a dark line across the middle
+      let tx = (select(bmin, bmin + block, inv > vec3f(0.0)) - g) * inv;
       tPrev = t;
       t += max(min(tx.x, min(tx.y, tx.z)), 0.0) + 0.02;
       continue;
@@ -481,7 +484,74 @@ fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
 
 const WG = 64
 const kernelVolume = h => 4 * Math.PI * h ** 3 * 16 / 315
-export const RENDER_PHASES = ['splat', 'field', 'march']
+// Resolution: the march, and the shading with it, at a scale of the canvas into a texture of its own,
+// then drawn up to the screen (UPSCALE_WGSL). Robert: "how could we further optimize this so it's
+// runnable on most devices?" The march was about 21 of 27 ms of the draw at 2494x1255 and its cost
+// follows the pixels, so a scale of 0.7 is about half of it and 0.5 a quarter. The upscale: bilinear,
+// Catmull-Rom (the cubic through the 4 by 4 texels around, as 9 bilinear taps), or smooth edges
+// (FXAA, below). Bilinear and the cubic were tried first: the inside of the lava held up at 0.5 (it is
+// smooth already, and the cubic kept the highlights crisp), but the silhouettes came out in stairs two
+// screen pixels wide, since the march's edge is a pixel in or out; FXAA on the small image took the
+// stairs out (268-tank3d-resolution-0.5 against -0.5-bilinear) and is the default. 1 draws straight
+// to the screen as before, no extra pass.
+const UPSCALE_WGSL = /* wgsl */`
+struct UP { dst: vec2f, mode: f32, pad: f32 }
+@group(0) @binding(0) var<uniform> P: UP;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+fn tap(uv: vec2f) -> vec3f { return textureSampleLevel(src, samp, uv, 0.0).rgb; }
+fn catmullRom(uv: vec2f) -> vec3f {
+  let size = vec2f(textureDimensions(src));
+  let sp = uv * size;
+  let t1 = floor(sp - 0.5) + 0.5;
+  let f = sp - t1;
+  let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  let w3 = f * f * (-0.5 + 0.5 * f);
+  let w12 = w1 + w2;
+  let a = (t1 - 1.0) / size;
+  let b = (t1 + w2 / w12) / size;
+  let c = (t1 + 2.0) / size;
+  var r = tap(vec2f(a.x, a.y)) * w0.x * w0.y + tap(vec2f(b.x, a.y)) * w12.x * w0.y + tap(vec2f(c.x, a.y)) * w3.x * w0.y;
+  r += tap(vec2f(a.x, b.y)) * w0.x * w12.y + tap(vec2f(b.x, b.y)) * w12.x * w12.y + tap(vec2f(c.x, b.y)) * w3.x * w12.y;
+  r += tap(vec2f(a.x, c.y)) * w0.x * w3.y + tap(vec2f(b.x, c.y)) * w12.x * w3.y + tap(vec2f(c.x, c.y)) * w3.x * w3.y;
+  return max(r, vec3f(0.0));
+}
+// Edges: the march's silhouettes are hard, a pixel in or out, so drawn up they are stairs as wide
+// as the scale (two screen pixels at 0.5). FXAA's simple form (Lottes's, the "FXAA 2" of NVIDIA's
+// samples) on the small image as it is scaled up: blurred along the edge, not across it, and only
+// where the luma says there is an edge.
+fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }
+fn fxaa(uv: vec2f) -> vec3f {
+  let px = 1.0 / vec2f(textureDimensions(src));
+  let nw = luma(tap(uv + vec2f(-0.5, -0.5) * px));
+  let ne = luma(tap(uv + vec2f(0.5, -0.5) * px));
+  let sw = luma(tap(uv + vec2f(-0.5, 0.5) * px));
+  let se = luma(tap(uv + vec2f(0.5, 0.5) * px));
+  let m = luma(tap(uv));
+  let lo = min(m, min(min(nw, ne), min(sw, se)));
+  let hi = max(m, max(max(nw, ne), max(sw, se)));
+  var dir = vec2f(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+  let reduce = max((nw + ne + sw + se) * 0.25 * (1.0 / 8.0), 1.0 / 128.0);
+  let k = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+  dir = clamp(dir * k, vec2f(-8.0), vec2f(8.0)) * px;
+  let a = 0.5 * (tap(uv + dir * (1.0 / 3.0 - 0.5)) + tap(uv + dir * (2.0 / 3.0 - 0.5)));
+  let b = a * 0.5 + 0.25 * (tap(uv - dir * 0.5) + tap(uv + dir * 0.5));
+  let lb = luma(b);
+  return select(b, a, lb < lo || lb > hi);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  let uv = p.xy / P.dst;
+  if (P.mode > 1.5) { return vec4f(fxaa(uv), 1.0); }
+  if (P.mode > 0.5) { return vec4f(catmullRom(uv), 1.0); }
+  return vec4f(tap(uv), 1.0);
+}
+`
+export const RENDER_PHASES = ['splat', 'field', 'march', 'upscale']
 
 export function createRenderer (device, format) {
   const mod = (code, label) => { const m = device.createShaderModule({ code, label }); m.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render ${label} ${x.lineNum}:${x.linePos} ${x.message}`) }); return m }
@@ -497,6 +567,15 @@ export function createRenderer (device, format) {
     fragment: { module: marchModule, entryPoint: 'fs', targets: [{ format }] },
     primitive: { topology: 'triangle-list' }
   })
+  const upModule = mod(UPSCALE_WGSL, 'upscale')
+  const upPipe = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: upModule, entryPoint: 'vs' },
+    fragment: { module: upModule, entryPoint: 'fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' }
+  })
+  const upBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  let low = null // the scaled march's texture { tex, w, h, bg }
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' })
   const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
@@ -580,8 +659,9 @@ export function createRenderer (device, format) {
     pass.end()
   }
   // c: { pos, fwd, right, up, tanHalf, aspect }; o: iso, bg {r, g, b}, wall, spec, rim, diffuse,
-  // edge, peek, depthShade; geo: geometry.js
-  function drawView (encoder, view, c, o, geo, passes = () => ({})) {
+  // edge, peek, depthShade, upscale (0 bilinear, 1 cubic); geo: geometry.js; size: the view's
+  // { w, h } and the march's scale of it (Resolution)
+  function drawView (encoder, view, c, o, geo, passes = () => ({}), size = null) {
     const s = state
     const uf = new Float32Array(18 * 4)
     uf.set([...c.pos, 0, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, 0,
@@ -594,10 +674,29 @@ export function createRenderer (device, format) {
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
     device.queue.writeBuffer(viewBuf, 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
-    const rpass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: bg }], ...passes('march') })
+    const scaled = size && size.scale < 1
+    let target = view
+    if (scaled) {
+      const w = Math.max(1, Math.round(size.w * size.scale))
+      const h = Math.max(1, Math.round(size.h * size.scale))
+      if (!low || low.w !== w || low.h !== h) {
+        if (low) low.tex.destroy()
+        const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING })
+        low = { tex, w, h, view: tex.createView() }
+        low.bg = device.createBindGroup({ layout: upPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: upBuf } }, { binding: 1, resource: low.view }, { binding: 2, resource: sampler }] })
+      }
+      target = low.view
+      device.queue.writeBuffer(upBuf, 0, new Float32Array([size.w, size.h, o.upscale || 0, 0]))
+    }
+    const rpass = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', storeOp: 'store', clearValue: bg }], ...passes('march') })
     rpass.setPipeline(marchPipe); rpass.setBindGroup(0, s.blur[1] > 0 ? s.marchSmoothBG : s.marchBG)
     rpass.draw(3)
     rpass.end()
+    if (!scaled) return
+    const upass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: bg }], ...passes('upscale') })
+    upass.setPipeline(upPipe); upass.setBindGroup(0, low.bg)
+    upass.draw(3)
+    upass.end()
   }
   // The field's density (x) as floats, for measuring (sizes and peaks against the iso); smoothed: the
   // shading's field.

@@ -71,6 +71,17 @@ const defaults = {
   blob: 1.7,
   iso: 0.5,
   detail: 1.5,
+  // Resolution: the march (and its shading) at this scale of the canvas, drawn up to the screen
+  // (render.js UPSCALE_WGSL) with Upscale: 0 bilinear, 1 cubic, 2 smooth edges (FXAA on the small
+  // image; the other two left the silhouettes in stairs as wide as the scale). Auto quality picks it, then Detail,
+  // then Grain, to hold Target fps (Robert: "automatic quality is definitely something we need here.
+  // we do have that already on the 2d lamp"); a hand on any of the three turns Auto off, as Pixels
+  // does in 2D.
+  resolution: 1,
+  upscale: 2,
+  auto: true,
+  target: 35,
+  handicap: 1, // for measuring: the draw done this many times over, a GPU this much slower at drawing
   beads: 1, // droplets drawn as beads however small (render.js DROP); 0: under four or five particles they vanished
   smooth: 1, // Normals in the panel: the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
   // The 2D lamp's Smooth and Blend (render.js BLUR_WGSL), radii in particle spacings: the field the
@@ -112,6 +123,7 @@ export async function start () {
     if (!(k in defaults) || k === 'theme') continue
     opts[k] = typeof defaults[k] === 'boolean' ? v === '1' || v === 'true' : typeof defaults[k] === 'number' ? Number(v) : v
   }
+  { const q = new URLSearchParams(location.search); if (q.has('resolution') && !q.has('auto')) opts.auto = false }
   const linked = readThemeLink()
   const themeList = linked ? [{ ...linked, name: linked.name + ' (link)' }, ...themes] : themes
   if (linked) opts.theme = themeList[0].name
@@ -295,7 +307,7 @@ export async function start () {
   select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() })
   slider('Depth z', 'depth', 0.03, 1, 0.01, rebuild, 'The tank\'s depth (z) as a share of the screen\'s height')
   slider('FOV', 'fov', 20, 60, 1, rebuild, 'Vertical field of view, degrees; the z = 0 glass always fills the screen')
-  slider('Grain', 'grain', 40, 160, 1, rebuild, 'Particle spacings across the screen\'s height')
+  slider('Grain', 'grain', 40, 160, 1, () => { byHand('grain'); rebuild() }, 'Particle spacings across the screen\'s height')
   slider('Pool', 'pool', 0.02, 0.5, 0.01, rebuild, 'Lava on the floor at the start, of the height')
   slider('Spin rpm', 'spin', 0, 6, 0.05, null, 'The cylinder\'s turn (the camera goes round, the lava does not)')
   slider('Seed', 'seed', 1, 999, 1, rebuild, 'The pots\' layout and the lava\'s start')
@@ -338,11 +350,22 @@ export async function start () {
   slider('Blob size', 'blob', 1, 3, 0.05)
   slider('Depth shade', 'depthShade', 0, 0.6, 0.01)
   slider('Diffuse', 'diffuse', 0, 1, 0.01)
-  select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], attachField)
+  select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], () => { byHand('detail'); attachField() })
   select('Normals', 'smooth', [[0, 'central'], [1, 'cubic']])
   slider('Smooth', 'blur', 0, 8, 0.1, null, 'The field the surface is shaded from, blurred: radius in particle spacings, so the particles\' bumps no longer show in the light (the 2D lamp\'s Smooth); the shape is not blurred; 0 none')
   slider('Blend', 'blend', 0, 12, 0.1, null, 'The heat colour blurred, radius in particle spacings, never less than Smooth (the 2D lamp\'s Blend)')
   slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more; 0: under four or five particles nothing is drawn')
+  heading('Quality')
+  slider('Resolution', 'resolution', 0.25, 1, 0.05, () => byHand('resolution'), 'The lava drawn at this share of the screen\'s pixels, then scaled up: 0.5 is a quarter of the pixels and about a quarter of the march')
+  select('Upscale', 'upscale', [[0, 'bilinear'], [1, 'cubic'], [2, 'smooth edges']])
+  slider('Target', 'target', 15, 120, 1, null, 'Auto quality\'s frame rate, frames a second')
+  const autoRow = document.createElement('div')
+  autoRow.className = 'modes'
+  autoRow.append(toggle('Auto quality', 'auto', () => autoOn(), 'Hold Target fps: Resolution down first, then Detail, then Grain (a Grain change starts the lava again, so it is rare); up again when there is room. Moving Resolution, Detail or Grain by hand turns it off'))
+  panel.append(autoRow)
+  const autoLine = document.createElement('div')
+  autoLine.className = 'count'
+  panel.append(autoLine)
   heading('Lava')
   slider('Heat', 'heat', 0, 4, 0.05)
   slider('Cooling', 'cooling', 0, 3, 0.05)
@@ -392,7 +415,8 @@ export async function start () {
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
-  const viewOpts = () => ({ iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
+  const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
+  const viewOpts = () => ({ upscale: opts.upscale, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
   let last = performance.now()
   let frame = 0
   let running = true
@@ -433,7 +457,9 @@ export async function start () {
     timing.stepsPerFrame = timing.stepsPerFrame * 0.95 + steps * 0.05
     if (draw) {
       renderer.buildField(encoder, fieldLook(Math.min(1, due)), timed)
-      renderer.drawView(encoder, ctx.getCurrentTexture().createView(), c, viewOpts(), geo, timed)
+      // the handicap (for measuring): the draw done again, untimed, before the timed one
+      for (let k = 1; k < opts.handicap; k++) { renderer.buildField(encoder, fieldLook(Math.min(1, due))); renderer.drawView(encoder, ctx.getCurrentTexture().createView(), c, viewOpts(), geo, untimed, screenSize()) }
+      renderer.drawView(encoder, ctx.getCurrentTexture().createView(), c, viewOpts(), geo, timed, screenSize())
     }
     const read = canTime && !readBusy
     if (read) {
@@ -453,11 +479,14 @@ export async function start () {
           const ms = Number(q[2 * k + 1] - q[2 * k]) / 1e6
           if (ms >= 0 && ms < 1000) timing.pass[p] = timing.pass[p] * 0.9 + ms * 0.1
         })
+        if (opts.resolution >= 1) timing.pass.upscale = 0
         readBuf.unmap()
         readBusy = false
       }).catch(() => { readBusy = false })
     }
     frame++
+    if (draw) auto.frames++
+    if (now - auto.since >= 1000) autoTick(now)
     if (frame % 10 === 0) showReadout()
     if (!hiddenBusy && now - lastHidden > 2000) {
       lastHidden = now
@@ -478,10 +507,163 @@ export async function start () {
       lines.push(`GPU step ${simMs.toFixed(2)} ms: ` + SIM_PHASES.map(p => `${p} ${timing.pass[p].toFixed(2)}`).join(', '))
       lines.push(`GPU draw ${drawMs.toFixed(2)} ms: ` + RENDER_PHASES.map(p => `${p} ${timing.pass[p].toFixed(2)}`).join(', '))
     } else lines.push('no timestamp queries on this adapter')
+    lines.push(autoText())
     const h = hiddenNow
     if (h) lines.push(`out of view: ${(100 * h.outShare).toFixed(1)}% of the free lava (${h.out.toLocaleString()} of ${h.free.toLocaleString()}: ${h.below} below, ${h.above} above, ${h.side} at the sides), ${h.pots.toLocaleString()} in the pots`)
     readout.textContent = lines.join('\n')
   }
+  // ---- Auto quality, the 2D lamp's Auto Pixels (src/app.js autoPixelsTick) grown to three knobs.
+  // Robert, on 2D: "what if we do like a auto adjusting fps? Like goal is 35 fps, then we reduce
+  // pixels until we hit the target fps or better"; and here: "automatic quality is definitely
+  // something we need here ... especially with our surface smoothing work, I think it won't be that
+  // noticeable." As in 2D: once a second the frame rate is counted; two seconds under Target steps
+  // down, a second at half again over it steps up, a rung just stepped down from is not tried again
+  // for half a minute (so it settles rather than hunts), and a hand on a knob turns it off. The ladder
+  // is Resolution first (the march is most of the draw and follows the pixels), then Detail (the field's
+  // voxels; the march's steps and the field's passes), then Grain, which builds the lamp again and so
+  // starts the lava over: Grain steps only in the first RAMP seconds, or down after GRAIN_SLOW seconds
+  // under Target at the bottom of the rest, and never up after the start.
+  // With GPU timestamps the step is not one rung but to the highest rung the measured passes say
+  // fits (the march by its pixels, the field and splat by voxels and particles, the sim by particles),
+  // so a slow machine settles in a few seconds instead of a rung every two; a step up must fit too,
+  // which is what lets it climb when the display caps the frame rate under half again over Target.
+  // Without timestamps it walks the ladder a rung at a time on the frame rate alone.
+  const RES_RUNGS = [1, 0.85, 0.7, 0.6, 0.5, 0.42, 0.35]
+  const DETAIL_RUNGS = [2, 1.5, 1]
+  const GRAIN_RUNGS = [0.85, 0.72] // of the hand's Grain
+  const RAMP = 20
+  const GRAIN_SLOW = 8
+  const HEADROOM = 0.85 // of the GPU's second the model may plan for
+  const NO_GAIN = 1.15 // a step down must raise the frame rate by this much to stay
+  const HOLD = 60
+  const hand = { detail: opts.detail, grain: opts.grain } // the top of the ladder (Resolution's is 1)
+  // quiet: seconds not judged (the start's shader compiles, a new rung's textures and queue)
+  const auto = { frames: 0, since: performance.now(), fps: 0, recent: [], slow: 0, fast: 0, failed: -1, failedUntil: 0, born: performance.now(), quiet: 2, log: [], lastDown: null, hold: 0, note: '', undos: 0, grainBarred: false }
+  // The rungs, best first. After the start the Grain in use is the top (it is never stepped up again),
+  // so Resolution and Detail climb back at it: built first with the hand's Grain on top throughout, a
+  // lamp that had stepped down a Grain could never climb again, the Grain rung above being barred.
+  function ladder (age) {
+    const top = age < RAMP ? hand.grain : opts.grain
+    const out = RES_RUNGS.map(r => ({ resolution: r, detail: hand.detail, grain: top }))
+    const floor = out[out.length - 1].resolution
+    let detail = hand.detail
+    for (const d of DETAIL_RUNGS) if (d < hand.detail) out.push({ resolution: floor, detail: detail = d, grain: top })
+    for (const g of GRAIN_RUNGS) { const grain = Math.round(hand.grain * g); if (grain < top) out.push({ resolution: floor, detail, grain }) }
+    return out
+  }
+  const rungOf = l => { let k = l.findIndex(r => Math.abs(r.resolution - opts.resolution) < 1e-6 && r.detail === opts.detail && r.grain === opts.grain); if (k < 0) k = 0; return k }
+  // A step's and a frame's GPU ms at rung r, from the passes measured at the rung now: the march by
+  // its pixels and its steps through the field (Detail, Grain), the splat and field by voxels, the
+  // sim by particles (Grain cubed).
+  function cost (r) {
+    const step = SIM_PHASES.reduce((t, p) => t + timing.pass[p], 0)
+    const g = r.grain / opts.grain
+    const dt = r.detail / opts.detail
+    const k = opts.handicap
+    const march = k * timing.pass.march * (r.resolution / opts.resolution) ** 2 * dt * g
+    const field = k * (timing.pass.splat + timing.pass.field) * dt ** 3 * g ** 3
+    const up = r.resolution < 1 ? k * (opts.resolution < 1 ? timing.pass.upscale : 0.5) : 0
+    return { step: step * g ** 3, draw: march + field + up }
+  }
+  const stepsPerSecond = fps => Math.min(opts.pace * 60, 3 * fps)
+  const usePerSecond = (r, fps) => { const c = cost(r); return stepsPerSecond(fps) * c.step + fps * c.draw }
+  // The frame rate rung r would run at, anchored to the frame rate now: the GPU time a second in use
+  // now (in the timestamps' own units, so when another program shares the GPU and every pass reads
+  // long, the ratio still holds) spent at r instead. Measured first as an absolute budget of 1000 ms a
+  // second: with the GPU shared the timestamps took in the other program's time (an upscale pass read
+  // 79 ms) and nothing ever fitted.
+  function fpsAt (r, fps) {
+    const c = cost(r)
+    const budget = usePerSecond(rungNow(), fps)
+    return Math.max(0, budget - stepsPerSecond(fps) * c.step) / c.draw
+  }
+  const rungNow = () => ({ resolution: opts.resolution, detail: opts.detail, grain: opts.grain })
+  // a step up fits by the timestamps alone: the GPU's second at Target with room to spare
+  const fits = r => usePerSecond(r, opts.target) <= HEADROOM * 1000
+  function applyRung (r, why) {
+    const was = { resolution: opts.resolution, detail: opts.detail, grain: opts.grain }
+    opts.resolution = r.resolution; opts.detail = r.detail; opts.grain = r.grain
+    for (const k of ['resolution', 'detail', 'grain']) controls[k].set()
+    auto.log.push({ t: +((performance.now() - auto.born) / 1000).toFixed(1), fps: Math.round(auto.fps), why, ...r })
+    if (auto.log.length > 50) auto.log.shift()
+    auto.slow = 0; auto.fast = 0; auto.quiet = 2
+    if (r.grain !== was.grain) rebuild()
+    else if (r.detail !== was.detail) attachField()
+  }
+  function autoTick (now) {
+    const fps = auto.frames * 1000 / (now - auto.since)
+    auto.frames = 0; auto.since = now
+    auto.fps = fps
+    auto.recent = [...auto.recent.slice(-2), fps]
+    const mean2 = () => auto.recent.slice(-2).reduce((a, b) => a + b, 0) / Math.min(2, auto.recent.length)
+    // off, paused (nothing to hold) or hidden (the timer's frames draw nothing): no verdict
+    if (!opts.auto || opts.paused || document.visibilityState === 'hidden') { auto.slow = 0; auto.fast = 0; auto.lastDown = null; return }
+    if (auto.quiet > 0) { auto.quiet--; return }
+    const age = (now - auto.born) / 1000
+    const l = ladder(age)
+    const k = rungOf(l)
+    // A step down that bought too little (under NO_GAIN, or under a quarter of the gain the timestamps
+    // foretold) is undone, and nothing steps down for HOLD seconds: the draw is not what holds the
+    // frame rate back (the sim, the CPU, or another page or program on the GPU). Measured: with the GPU
+    // kept at 100% by something else (another lamp tab, most likely), the lamp ran 4 to 8 fps at every
+    // rung from Resolution 1 down to 0.35, Detail coarse and Grain 72, and without this the governor
+    // took all of them in 14 seconds, starting the lava over twice for no frames at all. NO_GAIN
+    // alone did not catch it: at 5 fps a second's count is noise of a fifth either way.
+    if (auto.lastDown) {
+      const d = auto.lastDown
+      auto.lastDown = null
+      const got = mean2()
+      if (got < d.fps * NO_GAIN || (d.predicted && got < d.fps + 0.25 * (d.predicted - d.fps))) {
+        // each undo holds twice as long as the last, and a Grain step undone is not tried again (each
+        // try starts the lava over twice): at a fixed hold it would go down and back every minute
+        auto.undos++
+        auto.hold = now + HOLD * 1000 * 2 ** (auto.undos - 1)
+        if (d.from.grain !== opts.grain) auto.grainBarred = true
+        auto.note = `a step down bought too little (${d.fps.toFixed(0)} to ${got.toFixed(0)} fps${d.predicted ? `, ${d.predicted.toFixed(0)} expected` : ''}): held`
+        applyRung(d.from, 'undo')
+        return
+      }
+    }
+    auto.slow = fps < opts.target ? auto.slow + 1 : 0
+    auto.fast = fps > opts.target * 1.5 ? auto.fast + 1 : 0
+    if (auto.slow >= 2 && k < l.length - 1 && now >= auto.hold) {
+      // down: the highest rung under this one said to run at Target and a tenth, at least one; past
+      // Grain only on a long deficit
+      let next = k + 1
+      if (canTime) while (next < l.length - 1 && fpsAt(l[next], fps) < opts.target * 1.1 && l[next + 1].grain === opts.grain) next++
+      if (l[next].grain !== opts.grain && (auto.grainBarred || (age >= RAMP && auto.slow < GRAIN_SLOW))) return
+      auto.failed = k; auto.failedUntil = now + 30000
+      auto.lastDown = { from: l[k], fps: mean2(), predicted: canTime ? fpsAt(l[next], fps) : 0 }
+      auto.note = ''
+      applyRung(l[next], 'down')
+      return
+    }
+    // up: a rung at a time, never to the rung just stepped down from (for half a minute): after a
+    // second at half again over Target (2D's rule), or, with timestamps, when the rung above fits the
+    // GPU's second at Target with room to spare (a display's cap can hold the frame rate under half
+    // again over Target, at 60 Hz for any Target over 40)
+    if (k > 0 && !(k - 1 === auto.failed && now < auto.failedUntil)) {
+      if (auto.fast >= 1 || (canTime && fps >= opts.target * 0.95 && fits(l[k - 1]))) applyRung(l[k - 1], 'up')
+    }
+  }
+  function autoText () {
+    const d = { 1: 'coarse', 1.5: 'medium', 2: 'fine' }[opts.detail] || opts.detail
+    return `${opts.auto ? 'auto quality' : 'quality (auto off)'}: ${auto.fps.toFixed(0)} fps of ${opts.target}, Resolution ${opts.resolution.toFixed(2)} (${Math.round(canvas.width * opts.resolution)}x${Math.round(canvas.height * opts.resolution)}), Detail ${d}, Grain ${opts.grain}${opts.handicap > 1 ? `, handicap ${opts.handicap}` : ''}${opts.auto && auto.note && performance.now() < auto.hold ? ', ' + auto.note : ''}`
+  }
+  setInterval(() => { autoLine.textContent = autoText() }, 1000)
+  // A hand on Resolution, Detail or Grain: Auto off, and that value the top of the ladder when Auto is
+  // turned on again.
+  function byHand (key) {
+    if (key in hand) hand[key] = opts[key]
+    if (opts.auto) { opts.auto = false; controls.auto.set() }
+  }
+  function autoOn () {
+    controls.auto.set()
+    if (!opts.auto) return
+    hand.detail = Math.max(hand.detail, opts.detail); hand.grain = Math.max(hand.grain, opts.grain)
+    auto.slow = 0; auto.fast = 0; auto.failed = -1; auto.quiet = 1; auto.hold = 0; auto.lastDown = null; auto.undos = 0; auto.grainBarred = false
+  }
+
   nextFrame()
   status.textContent = ''
 
@@ -537,13 +719,68 @@ export async function start () {
       readBuf.unmap()
     }
     row.fieldBuild = await time((e, m) => { for (let j = 0; j < m; j++) renderer.buildField(e, look) })
-    row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, tex.createView(), c, viewOpts(), geo) })
+    row.resolution = opts.resolution
+    row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, tex.createView(), c, viewOpts(), geo, undefined, screenSize()) })
     row.frameAtPace = +(row.step * opts.pace + row.fieldBuild + row.march).toFixed(2)
     tex.destroy()
     running = true
     last = performance.now()
     nextFrame()
     return row
+  }
+
+  // The draw at the current Resolution, n times one submission each, the loop held: the least and the
+  // median of the march's and the upscale's timestamps and of the wall time submit to done. The least
+  // is the pass's own cost when the GPU is shared (another tab's lamp adds its time to every reading).
+  // batch: instead, the march alone `batch` times in one submission, the wall time over batch. With
+  // the GPU busy elsewhere every pass's timestamps take in the other's time too, and so do these:
+  // compare configurations in alternation over several rounds, and trust the order more than the
+  // ratios (on a GPU held at 100% by another tab, 0.25 of the pixels still cost a third of 1).
+  async function benchDraw ({ n = 15, batch = 0 } = {}) {
+    if (!canTime && !batch) return null
+    running = false
+    if (batch) {
+      await device.queue.onSubmittedWorkDone()
+      const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
+      const e0 = device.createCommandEncoder(); renderer.buildField(e0, fieldLook()); device.queue.submit([e0.finish()]); await device.queue.onSubmittedWorkDone()
+      const enc = device.createCommandEncoder()
+      for (let j = 0; j < batch; j++) renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo, untimed, screenSize())
+      const t0 = performance.now()
+      device.queue.submit([enc.finish()])
+      await device.queue.onSubmittedWorkDone()
+      const ms = (performance.now() - t0) / batch
+      tex.destroy()
+      running = true; last = performance.now(); nextFrame()
+      return +ms.toFixed(2)
+    }
+    while (readBusy) await new Promise(resolve => setTimeout(resolve, 10))
+    await device.queue.onSubmittedWorkDone()
+    const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
+    const c = camera()
+    const look = fieldLook()
+    const runs = { field: [], march: [], upscale: [], wall: [] }
+    for (let j = 0; j < n; j++) {
+      const enc = device.createCommandEncoder()
+      renderer.buildField(enc, look, timed) // the same field every time (the lava is held), timed with the rest
+      renderer.drawView(enc, tex.createView(), c, viewOpts(), geo, timed, screenSize())
+      enc.resolveQuerySet(querySet, 0, PHASES.length * 2, resolveBuf, 0)
+      enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, PHASES.length * 16)
+      const t0 = performance.now()
+      device.queue.submit([enc.finish()])
+      await device.queue.onSubmittedWorkDone()
+      runs.wall.push(performance.now() - t0)
+      await readBuf.mapAsync(GPUMapMode.READ)
+      const q = new BigInt64Array(readBuf.getMappedRange())
+      const ms = p => { const k = PHASES.indexOf(p); return Number(q[2 * k + 1] - q[2 * k]) / 1e6 }
+      runs.field.push(ms('splat') + ms('field')); runs.march.push(ms('march')); runs.upscale.push(opts.resolution < 1 ? ms('upscale') : 0)
+      readBuf.unmap()
+    }
+    tex.destroy()
+    running = true
+    last = performance.now()
+    nextFrame()
+    const stat = a => { const s = a.slice().sort((x, y) => x - y); return { min: +s[0].toFixed(2), median: +s[s.length >> 1].toFixed(2) } }
+    return { resolution: opts.resolution, upscale: opts.upscale, px: `${Math.round(canvas.width * opts.resolution)}x${Math.round(canvas.height * opts.resolution)}`, field: stat(runs.field), march: stat(runs.march), up: stat(runs.upscale), wall: stat(runs.wall) }
   }
 
   // Lava time as fast as the GPU goes, no drawing (for measuring with the page out of sight): the
@@ -692,7 +929,7 @@ export async function start () {
     const buf = device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
     const enc = device.createCommandEncoder()
     renderer.buildField(enc, fieldLook())
-    renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo)
+    renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo, undefined, screenSize())
     enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [w, h])
     device.queue.submit([enc.finish()])
     await buf.mapAsync(GPUMapMode.READ)
@@ -716,10 +953,22 @@ export async function start () {
     capture,
     trial,
     piecesOf,
+    benchDraw,
     opts, defaults, timing, hidden, benchPasses, orbitCam, camera, renderer,
     get sim () { return sim },
     get geo () { return geo },
-    set (changes, rebuildAfter = true) { Object.assign(opts, changes); for (const k of Object.keys(changes)) if (controls[k]) controls[k].set(); if (changes.theme) applyBg(); if ('peek' in changes) { if (opts.peek) framePeek(); attachField() } if (rebuildAfter) rebuild(); showMode() },
+    auto,
+    set (changes, rebuildAfter = true) {
+      Object.assign(opts, changes)
+      for (const k of ['resolution', 'detail', 'grain']) if (k in changes && !('auto' in changes)) byHand(k)
+      if ('auto' in changes) autoOn()
+      if ('detail' in changes && !rebuildAfter) attachField()
+      for (const k of Object.keys(changes)) if (controls[k]) controls[k].set()
+      if (changes.theme) applyBg()
+      if ('peek' in changes) { if (opts.peek) framePeek(); attachField() }
+      if (rebuildAfter) rebuild()
+      showMode()
+    },
     stop () { running = false },
     resume () { if (!running) { running = true; last = performance.now(); nextFrame() } }
   }
