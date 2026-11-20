@@ -1906,7 +1906,9 @@ export const SIM_DEFAULTS = {
 // floor and the ceiling, spread (cells) and cap their size, chill the bottles' cooling over the heat.
 export const FIRE_DEFAULTS = {
   heatSpots: SIM_DEFAULTS.heatSpots, elementLife: SIM_DEFAULTS.elementLife, elementHeat: SIM_DEFAULTS.elementHeat, elementRate: SIM_DEFAULTS.elementRate,
-  groups: 1.25, drops: 2, spread: 1.5, cap: 12, chill: 1
+  groups: 1.25, drops: 2, spread: 1.5, cap: 12, chill: 1,
+  // the honeycombs: firings and chillings a minute (Groups and Drops over Period, the pots' rates, as they were)
+  rate: 5, chillRate: 8
 }
 // FLIP N RELAX's knobs (see the header). on: the hybrid, else Relax; band: the surface band, in grid
 // cells (a radius each) that must all be full round a particle's cell for it to be bulk; flip: the
@@ -1926,6 +1928,7 @@ const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
 const WARMUP = 0.5
 const FIRST_BOOST = 1.5
+const HEAT_REF_H = 100 * SPACING
 
 // geo: geometry.js; layout: pots.js layoutPots; pool: lava depth over the floor, of the height.
 export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
@@ -2006,6 +2009,13 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const n = pts.length
   const capacity = Math.max(WG, Math.ceil(n / WG) * WG)
   const gravity = SIM_DEFAULTS.gravityPer900 * geo.refH / 900
+  // The heat in a step (the lit cells', the floor's, a finger's) in the temperature's own units, which
+  // scale with the height in spacings as gravity (what floats), Max temp and the cooling do. Before
+  // 2026-11-20 it did not: one 7 cluster fired at Heat 1 brought its lava to 2.11, 1.53 and 1.28 of what
+  // floats at Grain 60, 100 and 160 (Relax), and sent 57%, 14% and 3% of the lamp's lava up past a
+  // third of the height (at 160 the cells kept 88% of theirs). HEAT_REF_H the height the 2D lamp's
+  // constants were tuned at here (Grain 100's), so Grain 100 is as it was
+  const heatUnit = geo.refH / HEAT_REF_H
   const nbCap = Math.ceil(n * NB_SHARE / WG) * WG
 
   const module = device.createShaderModule({ code: SHADER, label: 'tank3d sim' })
@@ -2161,7 +2171,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   // The honeycombs (hex.js, patterns.js). The floor's firings come from the Pattern (a cell and its
   // cluster, or a ring or a column of cells) and from anything that calls fire (music mode, a
   // measurement), each a { t, cells, heat, life } (patterns.js); the ceiling's: a cell at random and
-  // its cluster, Drops a Period, chilled at Chill times the heat (the grid's drops). A firing's heat
+  // its cluster, Chill rate a minute, chilled at Chill times the heat (the grid's drops). A firing's heat
   // and life are the 2D lamp's draws (Element heat from 3/8 of it to it, Duration from a third of it to
   // it) at Vary 1, their means at Vary 0 (the default: the same glob every time); the first firing 1.5
   // times hotter, as the 2D kick off.
@@ -2199,17 +2209,21 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     for (const el of chillers) if (el.heat > 0 && heaterTime - el.start > el.life) el.heat = 0
     const name = o.pattern || 'random'
     if (honeyClock.pattern !== name) { honeyClock.pattern = name; honeyClock.k = 0; honeyClock.next = heaterTime }
-    const po = { speed: o.speed, heatSpots: o.heatSpots, groups: o.groups }
-    if (name !== 'off' && heaterTime >= honeyClock.next) {
-      fireCells(patternCells(layout, name, honeyClock.k++, o.cluster ?? 7, rnd, litCell), o, false)
-      honeyClock.next = heaterTime + patternWait(name, po, rnd)
+    // Fire rate and Chill rate, a minute. A pattern's firing leaves a cell that is still lit alone: lit
+    // again, its heat started over from nothing (the glow a sine from its start); at 15 firings a minute
+    // (Grain 100) 9 of the 105 cells lit were still lit from the firing before
+    const rate = Math.max(0, o.rate ?? 5)
+    if (name !== 'off' && rate > 0 && heaterTime >= honeyClock.next) {
+      fireCells(patternCells(layout, name, honeyClock.k++, o.cluster ?? 7, rnd, litCell).filter(id => !litCell(id)), o, false)
+      honeyClock.next = heaterTime + patternWait(name, { rate }, rnd)
     }
-    if (honeyClock.chill < 0) honeyClock.chill = heaterTime + o.heatSpots / Math.max(1e-3, o.drops) * randomRange(0.5, 1.5) * rnd()
-    if (o.drops > 0 && chillers.length && heaterTime >= honeyClock.chill) {
+    const chillWait = () => 60 / Math.max(0.01, o.chillRate ?? 8) * randomRange(0.5, 1.5)
+    if (honeyClock.chill < 0) honeyClock.chill = heaterTime + chillWait() * rnd()
+    if (o.chillRate > 0 && chillers.length && heaterTime >= honeyClock.chill) {
       const free = layout.ceiling.filter(c => !litCell(c.id))
       const from = free.length ? free : layout.ceiling
-      fireCells(clusterOf(layout, from[Math.floor(rnd() * from.length)].id, o.chillCluster ?? o.cluster ?? 7), o, true)
-      honeyClock.chill = heaterTime + o.heatSpots / Math.max(1e-3, o.drops) * randomRange(0.5, 1.5)
+      fireCells(clusterOf(layout, from[Math.floor(rnd() * from.length)].id, o.chillCluster ?? o.cluster ?? 7).filter(id => !litCell(id)), o, true)
+      honeyClock.chill = heaterTime + chillWait()
     }
     while (queue.length && queue[0].t <= heaterTime) {
       const f = queue.shift()
@@ -2250,7 +2264,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pf[20] = o.viscosity; pf[21] = d.reach; pf[22] = d.share; pf[23] = d.jacobi
     pf[24] = d.damp; pf[25] = d.liftCap; pf[26] = geo.refH / 1000 * o.cooling; pf[27] = geo.refH
     pu[28] = frame; pu[29] = lit.length; pu[30] = Math.min(MAX_TOUCHES, touches.length); pu[31] = cells
-    pf[32] = Math.min(1, heaterTime / 2); pf[33] = d.floorHeat; pf[34] = d.floorGlow; pf[35] = o.heat
+    pf[32] = Math.min(1, heaterTime / 2); pf[33] = d.floorHeat; pf[34] = d.floorGlow; pf[35] = o.heat * heatUnit
     pf[36] = d.kickBelow; pf[37] = d.fingerOverride; pu[38] = capacity; pu[39] = layout.nCeil
     pu[40] = layout.nFloor; pf[41] = round ? 1 : 0; pf[42] = geo.kindId; pf[43] = geo.radius || 0
     pf[44] = o.glass; pf[45] = d.wallPull; pf[46] = spacing; pf[47] = geo.span
@@ -2277,7 +2291,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
       wf.set([...t.o, 0, ...t.d, 0, ...t.v, t.radius], b)
       wu[b + 12] = t.mode
       wf[b + 13] = t.strength ?? 1
-      wf[b + 14] = d.touchHeat
+      wf[b + 14] = d.touchHeat * heatUnit
       wf[b + 15] = t.reach || 0
     })
     device.queue.writeBuffer(buffers.world, 0, wdata)

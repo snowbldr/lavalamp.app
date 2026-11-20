@@ -16,7 +16,7 @@ import { themes, readThemeLink } from './themes.js'
 import { buildGeometry, inView, SPACING } from './geometry.js'
 import { layoutPots, layoutGrid, layoutNoise, NOISE_DRAWS } from './pots.js'
 import { layoutHoney, HEX_DEFAULTS } from './hex.js'
-import { PATTERNS } from './patterns.js'
+import { PATTERNS, PATTERN_RATES } from './patterns.js'
 
 const FRAME = 1 / 60
 const ROOM_DEFAULT = 1.1
@@ -43,11 +43,13 @@ const defaults = {
   room: ROOM_DEFAULT,
   // The floor and the ceiling (hex.js): the heating and the cooling honeycomb (Robert: "no more pots and
   // bottles. geating honeycomb and cooling honeycomb"), or the pots and bottles (pots.js) as before, for A/B.
-  // The cells: Cell size spacings across the flats, Cell depth spacings deep, walls Cell wall thick; a
-  // firing lights a cell and its nearest Cluster - 1 (1, 3, 7, 19 the round ones) from Pattern
-  // (patterns.js), Pattern speed times its own rate (random: Groups a Period); Vary 0 lights each at
-  // the same heat for the same time, 1 draws them as the pots did; Heat reach how far up a lit cell's
-  // heat goes, of a cell. Chill cluster: the cooling honeycomb's. Rise (the lamp profile): the
+  // The cells: Cell size across the flats, Cell depth deep, walls Cell wall thick, all in hundredths of
+  // the height (Grain 100's spacings, so a cell is the same share of the lamp at any Grain); a firing
+  // lights a cell and its nearest Cluster - 1 (1, 3, 7, 19 the round ones) from Pattern (patterns.js),
+  // Fire rate a minute; Vary 0 lights each at the same heat for the same time, 1 draws them as the pots
+  // did; Heat reach how far up a lit cell's heat goes, of a cell. Chill rate and Chill cluster: the
+  // cooling honeycomb's. Pattern speed, and Groups, Drops and Period, were the honeycomb's rates before
+  // Fire rate and Chill rate (kept for the pots, and an old link's turned into the new ones on load). Rise (the lamp profile): the
   // honeycombs Rise of the taper in from the frustums' ends (1 at the straight part, the frustums
   // past them out of the sim). Cells: Peek draws the cells' walls, a lit one glowing.
   floor: 'honeycomb',
@@ -58,6 +60,8 @@ const defaults = {
   chillCluster: 7,
   pattern: 'random',
   patternSpeed: 1,
+  fireRate: 5, // firings a minute (sim.js FIRE_DEFAULTS rate: Groups 1.25 over Period 15, as random had)
+  chillRate: 8, // chillings a minute (Drops 2 over Period 15, as it was)
   vary: 0,
   cellReach: HEX_DEFAULTS.reach,
   rise: 1,
@@ -233,6 +237,12 @@ export async function start () {
     opts[k] = typeof defaults[k] === 'boolean' ? v === '1' || v === 'true' : typeof defaults[k] === 'number' ? Number(v) : v
   }
   { const q = new URLSearchParams(location.search); if (q.has('resolution') && !q.has('auto')) opts.auto = false }
+  // an old link's honeycomb rates (Pattern speed; Groups, Drops and Period) as Fire rate and Chill rate
+  {
+    const q = new URLSearchParams(location.search)
+    if (!q.has('fireRate') && ['patternSpeed', 'groups', 'period'].some(k => q.has(k))) opts.fireRate = +(60 * opts.patternSpeed * (opts.pattern in PATTERN_RATES ? PATTERN_RATES[opts.pattern] : opts.groups / opts.period)).toFixed(2)
+    if (!q.has('chillRate') && ['drops', 'period'].some(k => q.has(k))) opts.chillRate = +(60 * opts.drops / opts.period).toFixed(2)
+  }
   const linked = readThemeLink()
   const themeList = linked ? [{ ...linked, name: linked.name + ' (link)' }, ...themes] : themes
   if (linked) opts.theme = themeList[0].name
@@ -258,7 +268,7 @@ export async function start () {
     geo = buildGeometry(opts, aspect())
     const potGeo = { ...geo.potGeo, floorMin: geo.floorMin, ceilMax: geo.ceilMax, floorAt: geo.floorAt, ceilAt: geo.ceilAt }
     const layout = opts.floor === 'honeycomb'
-      ? layoutHoney(geo, { size: opts.cellSize, depth: opts.cellDepth, wall: opts.cellWall })
+      ? layoutHoney(geo, { size: opts.cellSize * cellUnit(), depth: opts.cellDepth * cellUnit(), wall: opts.cellWall * cellUnit() })
       : opts.layout === 'random'
       ? layoutPots(potGeo, { seed: opts.seed, round: opts.round })
       : opts.layout === 'grid'
@@ -269,7 +279,12 @@ export async function start () {
     due = 0
     hiddenNow = null
     showScene()
+    showMode()
   }
+  // The cells' knobs are in hundredths of the height, Grain 100's spacings: at Grain 160 a cell of 10
+  // used to be a sixteenth of the height and its 7 cluster's lava never left (a pool 32 spacings deep
+  // over cells 8 deep), at 60 a sixth and a firing took half the lamp's lava with it
+  const cellUnit = () => opts.grain / 100
 
   // ---- timing (profile.js)
   const prof = createProfiler(device, canTime)
@@ -376,9 +391,14 @@ export async function start () {
   panel.addEventListener('click', e => { const b = e.target.closest('button'); if (b) b.blur() })
   const readout = document.querySelector('#readout')
   const controls = {}
-  function select (label, key, choices, onChange) {
+  // Every control: its row, a way to show opts' value again (set), and where it applies (when, read by
+  // showMode: a row that does nothing in the mode the lamp is in is hidden, and a group with nothing
+  // left in it hides its heading). A hidden row's setting still comes from the link and goes into Share.
+  function register (key, row, set, when) { controls[key] = { row, set, when } }
+  function select (label, key, choices, onChange, title, when) {
     const row = document.createElement('label')
     row.className = 'row'
+    if (title) row.title = title
     const name = document.createElement('span')
     name.textContent = label
     const s = document.createElement('select')
@@ -392,10 +412,10 @@ export async function start () {
     s.addEventListener('change', () => { opts[key] = typeof opts[key] === 'number' ? Number(s.value) : typeof opts[key] === 'boolean' ? s.value === 'true' : s.value; onChange && onChange() })
     row.append(name, s)
     panel.append(row)
-    controls[key] = { row, set: () => { s.value = String(opts[key]) } }
+    register(key, row, () => { s.value = String(opts[key]) }, when)
     return row
   }
-  function slider (label, key, min, max, stepSize, onChange, title) {
+  function slider (label, key, min, max, stepSize, onChange, title, when) {
     const row = document.createElement('label')
     row.className = 'row'
     if (title) row.title = title
@@ -410,27 +430,40 @@ export async function start () {
     show()
     row.append(name, r, out)
     panel.append(row)
-    controls[key] = { row, set: () => { r.value = opts[key]; show() } }
+    register(key, row, () => { r.value = opts[key]; show() }, when)
     return row
   }
-  function toggle (label, key, onChange, title) {
+  function toggle (label, key, onChange, title, when) {
     const b = document.createElement('button')
     b.textContent = label
     if (title) b.title = title
     const show = () => { b.className = opts[key] ? 'on' : '' }
     b.addEventListener('click', () => { opts[key] = !opts[key]; show(); onChange && onChange() })
     show()
-    controls[key] = { row: b, set: show }
+    register(key, b, show, when)
     return b
+  }
+  function buttons (...list) {
+    const row = document.createElement('div')
+    row.className = 'modes'
+    row.append(...list)
+    panel.append(row)
+    return row
   }
   // The panel folds (Robert: "please make the settings groups collapsible, tehy're getting unwieldy
   // and hard to use", "would also be nice to be able to close the settings"): a click on a heading
   // folds its group, a shift click folds or opens them all, the x closes the panel and Settings
   // opens it again. What is folded is remembered in this browser; the lamp runs the same without it.
-  // Folding is a class, not style.display, so it never fights the rows that show by Sim or Shape
+  // Folding is a class, not style.display, so it never fights the rows that show by mode.
+  // FOLDED_FIRST: groups folded until opened, but only in a browser whose saved panel has never seen
+  // them (seen: every heading there was when it was last saved), so a group opened stays open
+  const FOLDED_FIRST = ['Advanced']
   const kept = (() => { try { return JSON.parse(localStorage.getItem('tank3d-panel')) || {} } catch { return {} } })()
   const shut = new Set(kept.shut || [])
-  const keep = () => { try { localStorage.setItem('tank3d-panel', JSON.stringify({ shut: [...shut], closed: document.body.classList.contains('nopanel') })) } catch {} }
+  const seen = new Set(kept.seen || [])
+  for (const name of FOLDED_FIRST) if (!seen.has(name)) shut.add(name)
+  const headings = {}
+  const keep = () => { try { localStorage.setItem('tank3d-panel', JSON.stringify({ shut: [...shut], seen: [...new Set([...seen, ...Object.keys(headings)])], closed: document.body.classList.contains('nopanel') })) } catch {} }
   function fold () {
     let folded = false
     for (const el of panel.children) {
@@ -448,7 +481,6 @@ export async function start () {
   openPanel.addEventListener('click', () => closePanel(false))
   document.body.append(openPanel)
   if (kept.closed) document.body.classList.add('nopanel')
-  const headings = {}
   const heading = text => {
     const h = document.createElement('div'); h.className = 'head'; h.textContent = text; h.title = 'Click to fold this group, shift click for all'
     h.addEventListener('click', e => {
@@ -460,30 +492,25 @@ export async function start () {
     panel.append(h)
     headings[text] = h
   }
-  heading('Container')
-  select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() })
-  slider('Depth z', 'depth', 0.03, 1, 0.01, rebuild, 'The tank\'s depth (z) as a share of the screen\'s height')
-  slider('FOV', 'fov', 20, 60, 1, rebuild, 'Vertical field of view, degrees; the z = 0 glass always fills the screen')
-  slider('Cylinder FOV', 'cylFov', 10, 60, 1, rebuild, 'The cylinder\'s vertical field of view, degrees (?cylFov=): narrower, the camera farther back and the cylinder wider, so the glass still frames the screen and the near lava is less magnified against the far (36: the near glass a third as far as the far glass, 24: half)')
-  slider('Eye height', 'eye', 0, 1, 0.05, rebuild, 'The camera\'s height, of the screen\'s (the tank): 0.5 centred; lower, the view\'s bottom flattens (0: level, so in Fit no lava hides under the view) and the top steepens; the screen still fills the view')
-  slider('Grain', 'grain', 40, 160, 1, () => { byHand('grain'); rebuild() }, 'Particle spacings across the screen\'s height')
-  slider('Pool', 'pool', 0.02, 0.5, 0.01, rebuild, 'Lava on the floor at the start, of the height (over the screen\'s bottom edge: the cylinder\'s frustum under the screen is full, then this much more)')
-  slider('Spin rpm', 'spin', 0, 6, 0.05, null, 'The cylinder\'s turn (the camera goes round, the lava does not)')
-  slider('Room', 'room', 0.6, 2, 0.05, rebuild, 'The cylinder\'s size in particle spacings, times today\'s (1), the camera as far back again: the glass frames the screen the same over more spacings, the pots (Pot lava particles each) a smaller share of it, the particles Room cubed times as many (?room=)')
-  slider('Taper height', 'taper', 0, 0.6, 0.01, rebuild, 'The lamp profile\'s frustums under and over the screen, each this share of the cylinder\'s diameter tall; out of the front view, Peek shows them; 0 the plain cylinder (?taper=)')
-  slider('Taper end', 'taperEnd', 0.2, 1, 0.01, rebuild, 'The floor\'s and the ceiling\'s width at the frustums\' ends, of the cylinder\'s diameter; the pots and the bottles laid out in them (?taperEnd=)')
-  slider('Seed', 'seed', 1, 999, 1, rebuild, 'The pots\' layout and the lava\'s start')
+
+  // ---- the rows, in the order Robert tunes: what fires and how often, how hot, how the lava moves,
+  // the cells, the look, quality, the container, then Advanced (settled speed experiments and
+  // debugging, folded). On top, unfolded, the three modes that decide which rows apply, and the buttons.
+  const tank = () => opts.container !== 'cylinder'
+  const cyl = () => opts.container === 'cylinder'
+  const hx = () => opts.floor === 'honeycomb'
+  const pots = () => opts.floor !== 'honeycomb'
+  const flip = () => opts.sim === 'flip'
+  const groupsFiring = () => pots() && opts.firing === 'groups'
+  select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() }, 'The container: a glass tank behind the screen, or a cylinder seen from outside and turning (?container=)')
+  select('Floor', 'floor', [['honeycomb', 'Honeycomb'], ['pots', 'Pots and bottles']], () => { rebuild(); showMode() }, 'The floor and the ceiling: the heating and the cooling honeycomb, every cell a well holding its own lava, lit alone or in clusters; or the pots and bottles as before (?floor=pots)')
+  select('Sim', 'sim', [['relax', 'Relax'], ['flip', 'FLIP N RELAX']], () => showMode(), 'Relax: every particle relaxed, as the 2D lamp. FLIP N RELAX: a grid moves the bulk and the surface band relaxes, cheaper with many particles; its own knobs show in their group (?sim=flip)')
   const countRow = document.createElement('div')
   countRow.className = 'count'
   panel.append(countRow)
-  const boxRow = document.createElement('div')
-  boxRow.className = 'modes'
-  const reroll = document.createElement('button')
-  reroll.textContent = 'Reroll'
-  reroll.title = 'New pots and bottles: a new seed'
-  reroll.addEventListener('click', () => { opts.seed = 1 + Math.floor(Math.random() * 999); controls.seed.set(); rebuild() })
   const reset = document.createElement('button')
   reset.textContent = 'Reset'
+  reset.title = 'Start the lava over (the same settings)'
   reset.addEventListener('click', rebuild)
   // Share (Robert: "we need the share settings button so I can give you links"): every setting that
   // differs from its default, as the ?name=value link the page already reads; copied, and put in the
@@ -509,76 +536,136 @@ export async function start () {
     const said = t => { share.textContent = t; setTimeout(() => { share.textContent = 'Share' }, 1500) }
     navigator.clipboard.writeText(link).then(() => said('Copied'), () => said('In the address bar'))
   })
-  boxRow.append(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded'), toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view'), toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the pots'), toggle('Pause', 'paused'), reroll, reset, share)
-  panel.append(boxRow)
-  heading('Honeycomb')
-  select('Floor', 'floor', [['honeycomb', 'Honeycomb'], ['pots', 'Pots and bottles']], () => { rebuild(); showMode() })
-  controls.floor.row.title = 'The floor and the ceiling: the heating and the cooling honeycomb, every cell a well holding its own lava, lit alone or in clusters; or the pots and bottles as before (?floor=pots)'
-  slider('Cell size', 'cellSize', 3, 24, 0.5, rebuild, 'A cell across its flats, in particle spacings (its centre that far from its neighbours\'); bigger cells hold more and there are fewer (?cellSize=)')
-  slider('Cell depth', 'cellDepth', 1, 30, 0.5, rebuild, 'How deep each cell goes under the floor (and up over the ceiling), in particle spacings; it holds that much more lava (?cellDepth=)')
-  slider('Cell wall', 'cellWall', 0, 4, 0.25, rebuild, 'The walls between cells, thick in particle spacings; the inside is the cell less the wall (?cellWall=)')
-  slider('Cluster', 'cluster', 1, 19, 1, null, 'Cells lit together: a cell and its nearest neighbours, 1, 3 (three at a corner), 7 (a ring round it), 19 (two rings); one glob, its size going with the count (?cluster=)')
-  select('Pattern', 'pattern', PATTERNS, null)
-  controls.pattern.row.title = 'The firing schedule (?pattern=): random, a cell at random, Groups a Period (today\'s feel); spiral, the cells along a spiral out from the middle and back, so the globs rise as a trail; ring, the rings round the middle outward; wave, the columns across the floor left to right and back; chase, round the rim; off, none (window.tank3d.sim.fire alone). Each a list of { time, cells, heat, life } (patterns.js), so anything can drive it'
-  slider('Pattern speed', 'patternSpeed', 0.1, 4, 0.05, null, 'The pattern\'s own pace times this (spiral and chase one every 3 s, wave every 4 s, ring every 5 s; random: Groups a Period) (?patternSpeed=)')
-  slider('Vary', 'vary', 0, 1, 0.05, null, 'How much a firing\'s heat and burn are drawn at random: 0 each the same (the mean), 1 the pots\' draws, a third of Duration to it and 3/8 of the heat to it (?vary=)')
-  slider('Heat reach', 'cellReach', 0.25, 2, 0.05, null, 'How far up into the pool a lit cell\'s heat reaches, of a cell (the Gaussian\'s radius; the pots\' was their bulb\'s width): shorter, the glob more the cells\' own lava and its size more nearly the cluster\'s, but quieter: at 0.75 globs of 1.3k, 4.5k, 6.3k and 14.4k particles from 1, 3, 7 and 19 cells (a lone cell threw in 2 of 3) and the lamp profile in FLIP N RELAX threw a free piece in 5 of 15 looks; at 1, 1.5k, 6.0k, 7.1k, 17.5k and 10 of 16; at 0.5 a lone cell threw nothing (?cellReach=)')
-  slider('Chill cluster', 'chillCluster', 1, 19, 1, null, 'The cooling honeycomb: ceiling cells chilled together, at random, Drops a Period (?chillCluster=)')
-  slider('Rise', 'rise', 0, 1, 0.05, rebuild, 'The lamp profile: the honeycombs this share of the taper in from the frustums\' ends; 1 at the straight part, the cells hanging into the frustums and the rest of them out of the sim (the cheap one); 0 at the ends, the frustums full of lava (?rise=)')
-  const cellRow = document.createElement('div')
-  cellRow.className = 'modes'
-  cellRow.append(toggle('Show cells', 'cellView', null, 'Peek: the cells\' walls drawn over the lava at the floor and the ceiling, a lit cell glowing (?cellView=0 off)'))
-  panel.append(cellRow)
-  heading('Pots')
-  select('Layout', 'layout', [['noise', 'Noise'], ['grid', 'Grid'], ['random', 'Random (first)']], () => { rebuild(); showMode() })
-  slider('Pots', 'count', 1, 80, 1, rebuild, 'Pots over the floor (and bottles over the ceiling); fewer are placed when they no longer fit')
-  slider('Evenness', 'evenness', 1, 30, 1, rebuild, 'Places tried for each pot, the one farthest from its neighbours kept: 1 plain random (clumps and holes), more evener')
-  slider('Min gap', 'minGap', 0, 6, 0.25, rebuild, 'The least room between two pots, in particle spacings (0: they may touch)')
-  slider('Turn', 'turn', 0, 180, 5, rebuild, 'The most a pot is turned about the vertical either way, degrees')
-  slider('Grid x', 'cols', 1, 24, 1, rebuild, 'Pots across the floor (and bottles across the ceiling)')
-  slider('Grid z', 'rows', 1, 6, 1, rebuild, 'Rows of pots in depth; a pot stays in its row, so rows overlap on screen but never touch')
-  slider('Jitter', 'jitter', 0, 1, 0.05, rebuild, 'How far a pot moves in the room its cell leaves it (0 the middle)')
-  slider('Pot lava', 'potLava', 100, 3000, 50, rebuild, 'What every pot and bottle holds, in particles (each form scaled to it)')
+  buttons(toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the cells (drag orbits, wheel zooms, shift drag cuts)'), toggle('Pause', 'paused', null, 'Hold the lava still (the picture keeps drawing)'), reset, share)
+
   heading('Firing')
-  select('Firing', 'firing', [['groups', 'Groups'], ['clocks', 'Clocks (each pot)']], showMode)
-  slider('Period', 'period', 2, 60, 1, null, 'The 2D lamp\'s Heat: seconds the rates are counted over')
-  slider('Duration', 'duration', 1, 40, 1, null, 'The 2D lamp\'s Burn: a firing lasts a third of it to it')
-  slider('Groups', 'groups', 0, 12, 0.25, null, 'Floor groups fired a period (the honeycomb: Random\'s firings a period)')
-  slider('Drops', 'drops', 0, 12, 0.25, null, 'Ceiling groups chilled a period (the honeycomb: clusters of Chill cluster cells at random)')
-  slider('Spread', 'spread', 0, 4, 0.05, null, 'A group\'s reach: the normal\'s deviation in grid cells (Noise: in about a pot\'s distance from its neighbour)')
-  slider('Cap', 'cap', 1, 30, 1, null, 'The most pots in a group')
-  slider('Chill', 'chill', 0, 4, 0.05, null, 'A chilled bottle\'s cooling, of a lit pot\'s heat')
-  slider('Pulses', 'pulses', 0, 16, 0.25, null, 'Clocks: lightings a period, shared by the pots')
+  select('Pattern', 'pattern', PATTERNS, null, 'Which cells fire, in what order (?pattern=): random, a cell at random with its cluster; spiral, along a spiral out from the middle and back, so the globs rise as a trail; ring, the rings round the middle outward; wave, the columns across the floor left to right and back; chase, round the rim; off, none (window.tank3d.sim.fire alone). Fire rate sets how often, for every pattern', hx)
+  slider('Fire rate', 'fireRate', 0, 60, 0.5, null, 'Firings a minute, every pattern: up, more globs. A cell still lit is left out of a firing, so past about one firing a Burn the clusters crowd each other and add less (?fireRate=)', hx)
+  slider('Cluster', 'cluster', 1, 19, 1, null, 'Cells lit together: a cell and its nearest neighbours, 1, 3 (three at a corner), 7 (a ring round it), 19 (two rings): up, bigger globs (?cluster=)', hx)
+  select('Firing', 'firing', [['groups', 'Groups'], ['clocks', 'Clocks (each pot)']], showMode, 'Pots: groups, a pot and its neighbours lit together, Groups a Period; or clocks, each pot on its own clock, Pulses a Period (?firing=)', pots)
+  slider('Period', 'period', 2, 60, 1, null, 'Pots: the seconds Groups, Drops and Pulses are counted over (the 2D lamp\'s Heat): up, everything fires less often (?period=)', pots)
+  slider('Groups', 'groups', 0, 12, 0.25, null, 'Pots: floor groups fired a Period: up, more globs (?groups=)', groupsFiring)
+  slider('Spread', 'spread', 0, 4, 0.05, null, 'Pots: a group\'s reach, the deviation of its normal in grid cells (Noise: about a pot\'s distance from its neighbour): up, bigger groups (?spread=)', groupsFiring)
+  slider('Cap', 'cap', 1, 30, 1, null, 'Pots: the most pots in a group (?cap=)', groupsFiring)
+  slider('Pulses', 'pulses', 0, 16, 0.25, null, 'Pots, clocks: lightings a Period, shared by the pots: up, more firings (?pulses=)', () => pots() && opts.firing === 'clocks')
+  slider('Burn', 'duration', 1, 40, 1, null, 'How long a firing heats, seconds, its heat a sine over the time (at Vary 0 two thirds of this, at Vary 1 drawn from a third of it to all of it): up, hotter and bigger globs and more cells lit at once (?duration=)')
+  slider('Vary', 'vary', 0, 1, 0.05, null, 'How much each firing\'s heat and burn are drawn at random: 0 each the same, so the same glob every time; 1 as the pots drew them (?vary=)', hx)
+  slider('Chill rate', 'chillRate', 0, 60, 0.5, null, 'The cooling honeycomb: ceiling clusters chilled a minute, at random: up, more cold drops falling (?chillRate=)', hx)
+  slider('Chill cluster', 'chillCluster', 1, 19, 1, null, 'The cooling honeycomb: ceiling cells chilled together (as Cluster): up, bigger drops (?chillCluster=)', hx)
+  slider('Drops', 'drops', 0, 12, 0.25, null, 'Pots: ceiling groups chilled a Period (?drops=)', groupsFiring)
+  slider('Chill', 'chill', 0, 4, 0.05, null, 'A chilling\'s strength, of a firing\'s heat: up, the ceiling\'s lava colder, heavier and quicker to drop (?chill=)', () => hx() || opts.firing === 'groups')
+
+  heading('Heat')
+  slider('Heat', 'heat', 0, 4, 0.05, null, 'All the heat put in: lit cells, the floor, a right drag. Up, hotter lava, globs leave sooner and bigger. The same at any Grain (it is scaled with the height in particles, as what floats is) (?heat=)')
+  slider('Cooling', 'cooling', 0, 3, 0.05, null, 'How fast the lava loses its heat: up, globs fall back sooner and the pool stays cold (?cooling=)')
+  slider('Conduct', 'conduction', 0, 0.3, 0.005, null, 'Heat shared between neighbouring lava a step: up, a glob\'s heat spreads into the pool round it, softer edges between hot and cold (?conduction=)')
+  slider('Heat reach', 'cellReach', 0.25, 2, 0.05, null, 'How far up into the pool a lit cell\'s heat reaches, of a cell: up, more of the pool goes with the cells\' own lava, bigger globs; down, the glob is more nearly the cells\' own (at 0.5 a lone cell threw nothing) (?cellReach=)', hx)
+
+  heading('Lava')
+  slider('Gravity', 'gravity', 0.3, 2, 0.05, null, 'Up: cold lava sinks faster and it takes more heat to float (the temperature that floats goes up with it) (?gravity=)')
+  slider('Viscosity', 'viscosity', 0, 100, 1, null, 'Up: thicker, slower, smoother lava; down, runnier and splashier (?viscosity=)')
+  slider('Inertia', 'wobble', 0, 2, 0.01, null, 'Up: the lava keeps its motion longer, wobbles and overshoots; 0 it moves only as the heat says (?wobble=)')
+  slider('Kick', 'kick', 0, 12, 0.1, null, 'The surface particles\' pull toward their neighbours, a surface tension: up, rounder blobs and beads (?kick=)')
+  slider('Glass', 'glass', 0, 3, 0.05, null, 'The glass\'s push on the lava next to it: up, the lava kept off the glass; 0 the clamp alone (?glass=)')
+  slider('Speed', 'pace', 0, 2, 0.05, null, 'Lava time against wall time: up, everything runs faster (more steps a frame, more GPU) (?pace=)')
+  slider('Touch', 'touch', 0.02, 0.25, 0.005, null, 'The pointer\'s reach, of the height: up, a drag pushes or heats a wider column (?touch=)')
+  slider('Pool', 'pool', 0.02, 0.5, 0.01, rebuild, 'Lava on the floor at the start, of the height (the cylinder: its frustum under the screen full, then this much more); starts the lava over (?pool=)')
+
+  heading('FLIP N RELAX')
+  slider('Band', 'band', 0.25, 3, 0.25, null, 'The surface band, in grid cells (2.45 spacings each): a particle is bulk (moved by the grid) only when the lava is full this far round it; the rest relax as in Relax. Up: more relaxed, a finer surface, slower (?band=)', flip)
+  slider('FLIP', 'flip', 0, 1, 0.01, null, 'The bulk\'s FLIP share: up, each particle keeps its own velocity (lively, splashy); 0 takes the grid\'s (PIC, thick and calm) (?flip=)', flip)
+  slider('Iterations', 'iters', 0, 80, 1, null, 'Pressure sweeps a step: up, the bulk holds its volume better (stiffer); down, cheaper and squashier (?iters=)', flip)
+  slider('Packing', 'packing', 0, 2, 0.01, null, 'The share of a cell\'s crowding the grid pushes out a step, holding the bulk at Relax\'s packing: up, firmer bulk (?packing=)', flip)
+  select('Pull', 'suck', [[true, 'both ways'], [false, 'out only']], null, 'Packing both ways (a thin cell pulled back together too) or only out of a crowded one (?suck=0 out only)', flip)
+  slider('Band near', 'bandNear', 0.25, 2, 0.05, null, 'The band\'s near pressure, of Relax\'s: up, a stickier surface that beads more (?bandNear=)', flip)
+
+  heading('Cells')
+  slider('Cell size', 'cellSize', 3, 24, 0.5, rebuild, 'A cell across its flats, in hundredths of the screen\'s height (Grain 100\'s spacings): up, bigger cells, fewer of them, bigger globs. The same at any Grain (?cellSize=)', hx)
+  slider('Cell depth', 'cellDepth', 1, 30, 0.5, rebuild, 'How deep each cell goes under the floor (and up over the ceiling), in hundredths of the height: up, more lava in reserve in each cell (?cellDepth=)', hx)
+  slider('Cell wall', 'cellWall', 0, 4, 0.25, rebuild, 'The walls between cells, thick in hundredths of the height: up, thicker walls, less lava a cell (?cellWall=)', hx)
+  slider('Rise', 'rise', 0, 1, 0.05, rebuild, 'The lamp profile: the honeycombs this share of the taper in from the frustums\' ends; 1 at the straight part (the frustums out of the sim, the cheap one); 0 at the ends, the frustums full of lava (?rise=)', () => hx() && cyl() && opts.taper > 0)
+  buttons(toggle('Show cells', 'cellView', null, 'Peek: the cells\' walls drawn over the lava at the floor and the ceiling, a lit cell glowing (?cellView=0 off)', () => hx() && opts.peek))
+  heading('Pots')
+  select('Layout', 'layout', [['noise', 'Noise'], ['grid', 'Grid'], ['random', 'Random (first)']], () => { rebuild(); showMode() }, 'How the pots and bottles are laid out: blue noise, a grid, or the first random layout (?layout=)', pots)
+  slider('Pots', 'count', 1, 80, 1, rebuild, 'Pots over the floor (and bottles over the ceiling); fewer are placed when they no longer fit (?count=)', () => pots() && opts.layout === 'noise')
+  slider('Evenness', 'evenness', 1, 30, 1, rebuild, 'Places tried for each pot, the one farthest from its neighbours kept: 1 plain random (clumps and holes), up evener (?evenness=)', () => pots() && opts.layout === 'noise')
+  slider('Min gap', 'minGap', 0, 6, 0.25, rebuild, 'The least room between two pots, in particle spacings (0: they may touch) (?minGap=)', () => pots() && opts.layout === 'noise')
+  slider('Turn', 'turn', 0, 180, 5, rebuild, 'The most a pot is turned about the vertical either way, degrees (?turn=)', () => pots() && opts.layout === 'noise')
+  slider('Grid x', 'cols', 1, 24, 1, rebuild, 'Pots across the floor (and bottles across the ceiling) (?cols=)', () => pots() && opts.layout === 'grid')
+  slider('Grid z', 'rows', 1, 6, 1, rebuild, 'Rows of pots in depth; a pot stays in its row, so rows overlap on screen but never touch (?rows=)', () => pots() && opts.layout === 'grid')
+  slider('Jitter', 'jitter', 0, 1, 0.05, rebuild, 'How far a pot moves in the room its cell leaves it (0 the middle) (?jitter=)', () => pots() && opts.layout === 'grid')
+  slider('Pot lava', 'potLava', 100, 3000, 50, rebuild, 'What every pot and bottle holds, in particles (each form scaled to it) (?potLava=)', () => pots() && opts.layout !== 'random')
+  buttons(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded (?round=1)', pots))
+
   heading('Look')
-  select('Theme', 'theme', themeList.map(t => [t.name, t.name]), applyBg)
-  slider('Blob size', 'blob', 1, 3, 0.05)
-  slider('Depth shade', 'depthShade', 0, 0.6, 0.01)
-  slider('Diffuse', 'diffuse', 0, 1, 0.01)
-  select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], () => { byHand('detail'); attachField() })
-  select('Normals', 'smooth', [[0, 'central'], [1, 'cubic']])
-  slider('Smooth', 'blur', 0, 8, 0.1, null, 'The field the surface is shaded from, blurred: radius in particle spacings, so the particles\' bumps no longer show in the light (the 2D lamp\'s Smooth); the shape is not blurred; 0 none')
-  slider('Blend', 'blend', 0, 12, 0.1, null, 'The heat colour blurred, radius in particle spacings, never less than Smooth (the 2D lamp\'s Blend)')
-  slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more; 0: under four or five particles nothing is drawn')
-  select('Round droplets', 'roundDrops', [[0, 'off'], [1, 'on']])
+  select('Theme', 'theme', themeList.map(t => [t.name, t.name]), applyBg, 'The colours: the lava\'s from cold to hot, and the background (?theme=)')
+  slider('Depth shade', 'depthShade', 0, 0.6, 0.01, null, 'Lava farther back drawn darker: up, more depth (?depthShade=)')
+  slider('Diffuse', 'diffuse', 0, 1, 0.01, null, 'The light\'s shading across the surface: up, more modelled, 0 flat colour (?diffuse=)')
+  slider('Smooth', 'blur', 0, 8, 0.1, null, 'The field the surface is shaded from, blurred, in particle spacings: up, the particles\' bumps no longer show in the light (the shape is not blurred) (?blur=)')
+  slider('Blend', 'blend', 0, 12, 0.1, null, 'The heat colour blurred, in particle spacings, never less than Smooth: up, hot and cold run together more (?blend=)')
+  slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more: up, bigger droplets; 0 under four or five particles nothing is drawn (?beads=)')
+
   heading('Quality')
-  slider('Resolution', 'resolution', 0.25, 1, 0.05, () => byHand('resolution'), 'The lava drawn at this share of the screen\'s pixels, then scaled up: 0.5 is a quarter of the pixels and about a quarter of the march')
-  select('Upscale', 'upscale', [[0, 'bilinear'], [1, 'cubic'], [2, 'smooth edges']])
-  select('Anti-alias', 'aa', [[0, 'off'], [1, 'edges'], [2, 'supersampled'], [3, 'FXAA']])
-  slider('Target', 'target', 15, 120, 1, null, 'Auto quality\'s frame rate, frames a second')
-  const autoRow = document.createElement('div')
-  autoRow.className = 'modes'
-  autoRow.append(toggle('Auto quality', 'auto', () => autoOn(), 'Hold Target fps: Resolution down first, then Detail, then Grain (a Grain change starts the lava again, so it is rare); up again when there is room. Moving Resolution, Detail or Grain by hand turns it off'),
-    toggle('Profile', 'profile', () => { showMode(); showProfile() }, 'GPU time for every pass by name (WebGPU timestamps), the sim per step and the draw per frame, and the CPU side\'s encode and submit, mean, median and least over 120 frames (?profile=1; also window.tank3d.profile()). Off, nothing is timed but one frame in four, by pass, for Auto quality'))
-  panel.append(autoRow)
-  const drawRow = document.createElement('div')
-  drawRow.className = 'modes'
-  drawRow.append(toggle('Sparse field', 'sparse', null, 'The field built only near the lava: the splat marks the 4 voxel bricks it writes, and the resolve, the coarse max and the halving skip the rest (85% of the volume is empty water), the accumulation cleared only where it was written. The same field to the bit (?sparse=0 the old way, for A/B)'),
-    toggle('Lean splat', 'leanSplat', null, 'With Sparse field: the splat leaves out an atomic add whose integer share is 0 (the kernel\'s outer shell, a colour channel near 0); the same field to the bit (?leanSplat=0 off)'))
-  panel.append(drawRow)
+  slider('Grain', 'grain', 40, 160, 1, () => { byHand('grain'); rebuild() }, 'Particles across the screen\'s height: up, finer lava and many more particles (Grain cubed), slower; the lamp moves the same (cells and heat follow it). Starts the lava over (?grain=)')
+  slider('Resolution', 'resolution', 0.25, 1, 0.05, () => byHand('resolution'), 'The lava drawn at this share of the screen\'s pixels, then scaled up: 0.5 is a quarter of the pixels and about a quarter of the march (?resolution=)')
+  select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], () => { byHand('detail'); attachField() }, 'The drawn field\'s voxels a spacing: finer, sharper small features, slower (?detail=)')
+  select('Upscale', 'upscale', [[0, 'bilinear'], [1, 'cubic'], [2, 'smooth edges']], null, 'How the lava drawn under Resolution 1 is scaled up: smooth edges (FXAA on the small image) hides the stairs best (?upscale=)', () => opts.resolution < 1)
+  select('Anti-alias', 'aa', [[0, 'off'], [1, 'edges'], [2, 'supersampled'], [3, 'FXAA']], null, 'The lava\'s edges: edges (each edge pixel\'s coverage, about free), supersampled (no smoother, a millisecond more), FXAA (softer), off (stairs) (?aa=)')
+  slider('Target', 'target', 15, 120, 1, null, 'Auto quality\'s frame rate, frames a second (?target=)', () => opts.auto)
+  buttons(toggle('Auto quality', 'auto', () => { autoOn(); showMode() }, 'Hold Target fps: Resolution down first, then Detail, then Grain (a Grain change starts the lava again, so it is rare); up again when there is room. Moving Resolution, Detail or Grain by hand turns it off'))
+  const autoLine = document.createElement('div')
+  autoLine.className = 'count'
+  panel.append(autoLine)
+
+  heading('Container')
+  slider('Depth z', 'depth', 0.03, 1, 0.01, rebuild, 'The tank\'s depth (z) as a share of the screen\'s height: up, room for lava side by side in depth (?depth=)', tank)
+  slider('Eye height', 'eye', 0, 1, 0.05, rebuild, 'The camera\'s height, of the screen\'s: 0.5 centred; lower, the view\'s bottom flattens (0: level, so in Fit no lava hides under the view) and the top steepens (?eye=)', tank)
+  slider('FOV', 'fov', 20, 60, 1, rebuild, 'Vertical field of view, degrees: up, more perspective (the near glass always fills the screen) (?fov=)', tank)
+  slider('Cylinder FOV', 'cylFov', 10, 60, 1, rebuild, 'The cylinder\'s field of view, degrees: down, the camera farther back and the near lava less magnified against the far (?cylFov=)', cyl)
+  slider('Spin rpm', 'spin', 0, 6, 0.05, null, 'The cylinder\'s turn, revolutions a minute (the camera goes round, the lava does not) (?spin=)', cyl)
+  slider('Room', 'room', 0.6, 2, 0.05, rebuild, 'The cylinder\'s size in particles, times today\'s, the camera as far back again: up, the cells a smaller share of it, Room cubed times the particles (?room=)', cyl)
+  slider('Taper height', 'taper', 0, 0.6, 0.01, rebuild, 'The lamp profile\'s frustums under and over the screen, each this share of the diameter tall (out of the front view, Peek shows them); 0 the plain cylinder (?taper=)', cyl)
+  slider('Taper end', 'taperEnd', 0.2, 1, 0.01, rebuild, 'The floor\'s and the ceiling\'s width at the frustums\' ends, of the diameter (?taperEnd=)', () => cyl() && opts.taper > 0)
+  slider('Seed', 'seed', 1, 999, 1, rebuild, 'The lava\'s start and the random draws (which cells fire; the pots\' layout) (?seed=)')
+  const reroll = document.createElement('button')
+  reroll.textContent = 'Reroll'
+  reroll.title = 'A new Seed: a new start, new random firings (new pots and bottles)'
+  reroll.addEventListener('click', () => { opts.seed = 1 + Math.floor(Math.random() * 999); controls.seed.set(); rebuild() })
+  buttons(toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view (?fit=0 off)', tank), reroll)
+
+  heading('Advanced')
+  select('Normals', 'smooth', [[0, 'central'], [1, 'cubic']], null, 'The surface normal: cubic (the B-spline, smooth light), or central differences, which striped (?smooth=0)')
+  select('Round droplets', 'roundDrops', [[0, 'off'], [1, 'on']], null, 'Small droplets cut from the cubic field, round; off, the trilinear field\'s diamonds and slivers (?roundDrops=0)')
+  slider('Blob size', 'blob', 1, 3, 0.05, null, 'How far each particle\'s blob reaches in the drawn field (normalised, so the surface hardly moves: 1 to 3 changed 0.4% of the pixels): up, the particles\' bumps a little smoother (?blob=)')
+  slider('Cell bulk', 'potBulk', 0, 4, 0.25, null, 'FLIP N RELAX, speed: the lava this many grid cells down in the cells (or the pots) may be bulk too, which is cheaper; 0 every cell\'s lava relaxes. Little to see: 0 to 1 moved 1.5k of 34k particles from band to bulk at Grain 60, 1 to 4 none (?potBulk=)', flip)
+  select('Band by', 'bandBy', [['reach', 'reach'], ['cell', 'cell']], null, 'FLIP N RELAX: the band measured from the particle (reach, fractions of Band too) or from its cell (whole cells) (?bandBy=cell)', flip)
+  select('Merge', 'merge', [[false, 'off'], [true, 'on']], null, 'FLIP N RELAX: the deep bulk merged Ratio particles to one, split back near the band (variable size particles; ?merge=1)', flip)
+  const merging = () => flip() && opts.merge
+  select('Ratio', 'mergeRatio', [[2, '2 to 1'], [4, '4 to 1'], [8, '8 to 1']], null, 'Merge: particles merged to one (?mergeRatio=)', merging)
+  slider('Merge depth', 'mergeDepth', 0, 4, 1, null, 'Merge: particles merge this many cells and two more from the surface band, and split back at this many; deeper keeps more of the lava full size (?mergeDepth=)', merging)
+  slider('Merge heat', 'mergeHeat', 0, 0.5, 0.01, null, 'Merge: only lava this close in temperature (of what floats) merges, so a hot thread keeps its lift (?mergeHeat=)', merging)
+  select('Deep tier', 'tier', [[false, 'off'], [true, 'a cell as one']], null, 'Merge: the lava Tier depth cells or more inside the band merged a whole cell (about 17 particles) to one, split back a cell nearer the band (?tier=1)', merging)
+  slider('Tier depth', 'tierDepth', 2, 6, 1, null, 'Deep tier: cells from the band where a cell\'s lava merges to one; split back at one less (?tierDepth=)', () => merging() && opts.tier)
+  select('Calm merge', 'calm', [[false, 'off'], [true, 'on']], () => showMode(), 'Parked, not for tuning. FLIP N RELAX: the band merged too where the lava is calm, split back ahead of the pointer (?calm=1)', flip)
+  const calming = () => flip() && opts.calm
+  slider('Calm speed', 'calmSpeed', 0, 10, 0.1, null, 'Calm merge: lava slower than this, spacings a second, merges; twice it splits (?calmSpeed=)', calming)
+  slider('Calm shear', 'calmShear', 0, 10, 0.1, null, 'Calm merge: no next cell\'s mean move off this cell\'s by more than this, spacings a second; twice it splits (?calmShear=)', calming)
+  slider('Calm thick', 'calmThick', 0, 1, 0.05, null, 'Calm merge: the cells round full by this much on average, so a flat pool top merges and a thread stays fine (?calmThick=)', calming)
+  slider('Calm reach', 'calmReach', 0.5, 6, 0.1, null, 'Calm merge: the lava within this many Touch radii of the pointer stays fine (?calmReach=)', calming)
+  slider('Calm lead', 'calmLead', 0, 2, 0.05, null, 'Calm merge: the pointer\'s reach grows by its speed times this many seconds (?calmLead=)', calming)
+  buttons(
+    toggle('Fused', 'walkFuse', null, 'FLIP N RELAX: the band\'s first density summed while its neighbour list is built, one walk fewer a step, the same sums (?walkFuse=0 off)', flip),
+    toggle('One walk', 'walkKV', null, 'FLIP N RELAX: the band\'s kick and viscosity in one walk, one fewer a step; the viscosity then sees the velocities from before the kick (?walkKV=1 on)', flip))
+  slider('List reach', 'skin', 1, 1.1, 0.01, null, 'FLIP N RELAX: the band\'s neighbour list holds neighbours within this many kernel radii; 1 (was 1.05) about 13% shorter lists (?skin=)', flip)
+  slider('Band iterations', 'bandIters', 1, 2, 1, null, 'FLIP N RELAX: the band\'s density relaxation passes a step; 2 is Relax\'s, 1 faster with a softer surface (?bandIters=1)', flip)
+  buttons(
+    toggle('Sparse field', 'sparse', null, 'The field built only near the lava (85% of the volume is empty water); the same field to the bit (?sparse=0 the old way, for A/B)'),
+    toggle('Lean splat', 'leanSplat', null, 'With Sparse field: the splat leaves out an atomic add whose integer share is 0; the same field to the bit (?leanSplat=0 off)', () => opts.sparse),
+    toggle('Profile', 'profile', () => { showMode(); showProfile() }, 'GPU time for every pass by name (WebGPU timestamps), the sim per step and the draw per frame, and the CPU side\'s encode and submit, over 120 frames (?profile=1; also window.tank3d.profile()). Off, one frame in four is timed by pass, for Auto quality'))
   slider('Skip levels', 'skipLevels', 1, 3, 1, null, 'The march crosses empty water in blocks of up to 4 voxels (1, the old way), 8 (2) or 16 (3): fewer steps for a ray through nothing; the picture the same (?skipLevels=)')
-  select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
-  select('Debug view', 'debug', Object.entries(DEBUG_VIEWS).map(([k, v]) => [k, v[1]]), () => showDebug())
-  controls.debug.row.title = 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat, band or hidden): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles; hidden pieces, a ring round every small free piece of lava the sim has that the picture does not show (window.tank3d.hiddenScan()). Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()'
+  select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']], null, 'Profile by dispatch: each dispatch of a lumped pass (the relax pass holds the neighbour list, two densities, two relaxes, two copies) begun as its own pass, so each has a time; by pass: the passes as they are, lumped (?profileBy=pass)', () => opts.profile)
+  select('Debug view', 'debug', Object.entries(DEBUG_VIEWS).map(([k, v]) => [k, v[1]]), () => showDebug(), 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat, band or hidden): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles; hidden pieces, a ring round every small free piece of lava the sim has that the picture does not show (window.tank3d.hiddenScan()). Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()')
+  fold()
   const legend = document.createElement('div')
   Object.assign(legend.style, { position: 'fixed', right: '12px', bottom: '12px', maxWidth: 'min(420px, calc(100vw - 24px))', font: '11px ui-monospace, monospace', color: 'rgba(236, 236, 236, 0.9)', background: 'rgba(0, 0, 0, 0.6)', padding: '6px 8px', borderRadius: '6px', pointerEvents: 'none', display: 'none', whiteSpace: 'normal' })
   document.body.append(legend)
@@ -602,73 +689,19 @@ export async function start () {
     }
   }
   showDebug()
-  controls.profileBy.row.title = 'Profile by dispatch: each dispatch of a lumped pass (the relax pass holds the neighbour list, two densities, two relaxes, two copies) begun as its own pass, so each has a time; by pass: the passes as they are, lumped (?profileBy=pass)'
-  const autoLine = document.createElement('div')
-  autoLine.className = 'count'
-  panel.append(autoLine)
-  heading('Lava')
-  slider('Heat', 'heat', 0, 4, 0.05)
-  slider('Cooling', 'cooling', 0, 3, 0.05)
-  slider('Gravity', 'gravity', 0.3, 2, 0.05)
-  slider('Viscosity', 'viscosity', 0, 100, 1)
-  slider('Inertia', 'wobble', 0, 2, 0.01)
-  slider('Kick', 'kick', 0, 12, 0.1)
-  slider('Conduct', 'conduction', 0, 0.3, 0.005)
-  slider('Glass', 'glass', 0, 3, 0.05, null, 'The glass particles\' push (wallNear); 0 is the clamp alone')
-  slider('Speed', 'pace', 0, 2, 0.05)
-  slider('Touch', 'touch', 0.02, 0.25, 0.005)
-  heading('FLIP N RELAX')
-  select('Sim', 'sim', [['relax', 'Relax'], ['flip', 'FLIP N RELAX']], () => showMode())
-  slider('Band', 'band', 0.25, 3, 0.25, null, 'The surface band, in grid cells (2.45 spacings each): a particle is bulk (moved by the grid) only when the lava is full this far round it (Band by reach: from the particle, fractions too; by cell: every cell this far round its own, whole cells); the rest relax as in Relax. Wider: more relaxed, slower')
-  select('Band by', 'bandBy', [['reach', 'reach'], ['cell', 'cell']], null)
-  slider('FLIP', 'flip', 0, 1, 0.01, null, 'The bulk\'s FLIP share: 1 keeps each particle\'s own velocity (lively, splashy), 0 takes the grid\'s (PIC, thick and calm)')
-  slider('Iterations', 'iters', 0, 80, 1, null, 'Pressure sweeps a step (red black); fewer: cheaper and squashier')
-  slider('Packing', 'packing', 0, 2, 0.01, null, 'The share of a cell\'s crowding the grid pushes out a step, holding the bulk at Relax\'s packing (17.5 particles a cell)')
-  select('Pull', 'suck', [[true, 'both ways'], [false, 'out only']], null)
-  slider('Band near', 'bandNear', 0.25, 2, 0.05, null, 'The band\'s near pressure, of Relax\'s: the stickiness and the beading of the surface')
-  slider('Pot bulk', 'potBulk', 0, 4, 0.25, null, 'The lava in the pots this many cells under the floor (over the ceiling) may be bulk too; 0: every pot\'s lava relaxes')
-  select('Merge', 'merge', [[false, 'off'], [true, 'on']], null)
-  select('Ratio', 'mergeRatio', [[2, '2 to 1'], [4, '4 to 1'], [8, '8 to 1']], null)
-  slider('Merge depth', 'mergeDepth', 0, 4, 1, null, 'Merge: particles merge this many cells and two more from the surface band, and split back at this many; deeper keeps more of the lava full size')
-  slider('Merge heat', 'mergeHeat', 0, 0.5, 0.01, null, 'Merge: only lava this close in temperature (of gravity, the temperature that floats) merges, so a hot thread rising through the pool keeps its lift')
-  select('Calm merge', 'calm', [[false, 'off'], [true, 'on']], null)
-  controls.calm.row.title = 'The band merged Ratio to one too where the lava is calm (slow, not sheared, thick, the pointer far), so the surface is coarse where nothing happens to it, and split back to units ahead of the pointer or when it moves, thins or shears; with Merge on the deep bulk merges as before (?calm=1)'
-  slider('Calm speed', 'calmSpeed', 0, 10, 0.1, null, 'Calm merge: lava slower than this, spacings a second (its cell\'s mean move this step), merges; twice it splits (?calmSpeed=)')
-  slider('Calm shear', 'calmShear', 0, 10, 0.1, null, 'Calm merge: no next cell\'s mean move off this cell\'s by more than this, spacings a second (a velocity gradient over a cell, so a stretch or a shear); twice it splits (?calmShear=)')
-  slider('Calm thick', 'calmThick', 0, 1, 0.05, null, 'Calm merge: the cells round (3 by 3 by 3) full by this much on average, so a flat pool top (about a half) merges and a thread, a neck or a droplet stays fine; three quarters of it splits (?calmThick=)')
-  slider('Calm reach', 'calmReach', 0.5, 6, 0.1, null, 'Calm merge: the lava within this many Touch radii of the pointer (hovering too) stays fine, and merges at half again (?calmReach=)')
-  slider('Calm lead', 'calmLead', 0, 2, 0.05, null, 'Calm merge: the pointer\'s reach grows by its speed times this many seconds, so lava is split before the pointer gets there (?calmLead=)')
-  select('Deep tier', 'tier', [[false, 'off'], [true, 'a cell as one']], null)
-  controls.tier.row.title = 'With Merge: the lava Tier depth cells or more inside the band merged a whole cell (about 17 particles, at most 64) to one particle, split back to units a cell nearer the band (?tier=1)'
-  slider('Tier depth', 'tierDepth', 2, 6, 1, null, 'Deep tier: cells from the band where a cell\'s lava merges to one; split back at one less (?tierDepth=)')
-  const walkRow = document.createElement('div')
-  walkRow.className = 'modes'
-  walkRow.append(
-    toggle('Fused', 'walkFuse', null, 'The band\'s first density summed while its neighbour list is built: one walk fewer a step, the same sums (?walkFuse=0 off)'),
-    toggle('One walk', 'walkKV', null, 'The band\'s kick and viscosity in one walk, one fewer a step; the viscosity then sees the velocities from before the kick, not after, so the lava moves a little differently (?walkKV=1 on)'))
-  panel.append(walkRow)
-  controls.walks = { row: walkRow, set () {} }
-  slider('List reach', 'skin', 1, 1.1, 0.01, null, 'The band\'s neighbour list holds neighbours within this many kernel radii (?skin=); 1 (was 1.05): about 13% shorter lists and walks, and a pair that comes within reach during a step\'s relaxation is missed until the next, where its push is near nothing')
-  slider('Band iterations', 'bandIters', 1, 2, 1, null, 'The band\'s density relaxation passes a step (?bandIters=1); 2 is Relax\'s, 1 skips a density and a relax walk: faster, the surface softer')
   const help = document.querySelector('#help')
+  // Each row by its when; a buttons row with none of its buttons shown, and a heading with nothing
+  // shown under it, hidden too. Run after anything that changes a mode (the selects, Peek, Auto, a link)
   function showMode () {
-    controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
-    controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
-    for (const k of ['spin', 'room', 'taper', 'taperEnd', 'cylFov']) controls[k].row.style.display = opts.container === 'cylinder' ? '' : 'none'
-    controls.fov.row.style.display = opts.container === 'cylinder' ? 'none' : ''
-    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat', 'calm', 'calmSpeed', 'calmShear', 'calmThick', 'calmReach', 'calmLead', 'tier', 'tierDepth', 'walks', 'skin', 'bandIters']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
-    const hx = opts.floor === 'honeycomb'
-    for (const k of ['cellSize', 'cellDepth', 'cellWall', 'cluster', 'pattern', 'patternSpeed', 'vary', 'cellReach', 'chillCluster', 'cellView']) controls[k].row.style.display = hx ? '' : 'none'
-    controls.rise.row.style.display = hx && opts.container === 'cylinder' ? '' : 'none'
-    headings.Pots.style.display = hx ? 'none' : ''
-    for (const k of ['layout', 'count', 'evenness', 'minGap', 'turn', 'cols', 'rows', 'jitter', 'potLava', 'round', 'firing', 'spread', 'cap', 'pulses']) controls[k].row.style.display = hx ? 'none' : ''
-    for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' && !hx ? '' : 'none'
-    for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' && !hx ? '' : 'none'
-    controls.potLava.row.style.display = opts.layout === 'random' || hx ? 'none' : ''
-    for (const k of ['groups', 'drops', 'chill']) controls[k].row.style.display = opts.firing === 'groups' || hx ? '' : 'none'
-    for (const k of ['spread', 'cap']) controls[k].row.style.display = opts.firing === 'groups' && !hx ? '' : 'none'
-    controls.pulses.row.style.display = opts.firing === 'clocks' && !hx ? '' : 'none'
-    controls.profileBy.row.style.display = opts.profile ? '' : 'none'
+    for (const c of Object.values(controls)) c.row.style.display = !c.when || c.when() ? '' : 'none'
+    for (const row of panel.querySelectorAll('.modes')) row.style.display = [...row.children].some(b => b.style.display !== 'none') ? '' : 'none'
+    let head = null
+    let any = false
+    const close = () => { if (head) head.style.display = any ? '' : 'none' }
+    for (const el of panel.children) {
+      if (el.classList.contains('head')) { close(); head = el; any = false } else if (head && el.style.display !== 'none') any = true
+    }
+    close()
     help.textContent = (opts.peek ? 'Peek: drag orbits, wheel zooms, shift drag cuts, right drag heats' : 'Drag: push the lava, right drag: heat') + ', H hides the panel'
   }
   function showScene () {
@@ -700,7 +733,7 @@ export async function start () {
   showMode()
 
   // ---- loop
-  const fireOpts = () => ({ reach: opts.cellReach, pattern: opts.pattern, speed: opts.patternSpeed, cluster: opts.cluster, chillCluster: opts.chillCluster, vary: opts.vary, mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
+  const fireOpts = () => ({ reach: opts.cellReach, pattern: opts.pattern, rate: opts.fireRate, chillRate: opts.chillRate, cluster: opts.cluster, chillCluster: opts.chillCluster, vary: opts.vary, mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, floor: opts.dropFloor, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
@@ -950,6 +983,7 @@ export async function start () {
     auto.slow = 0; auto.fast = 0; auto.quiet = 2
     if (r.grain !== was.grain) rebuild()
     else if (r.detail !== was.detail) attachField()
+    showMode()
   }
   function autoTick (now) {
     const fps = auto.frames * 1000 / (now - auto.since)
@@ -1017,6 +1051,7 @@ export async function start () {
   function byHand (key) {
     if (key in hand) hand[key] = opts[key]
     if (opts.auto) { opts.auto = false; controls.auto.set() }
+    showMode()
   }
   function autoOn () {
     controls.auto.set()

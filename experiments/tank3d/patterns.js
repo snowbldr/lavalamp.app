@@ -4,7 +4,7 @@
 // hex.js), the heat (of the honeycomb's Element heat) and how long they stay lit (seconds). Anything
 // can drive the floor with a list of these (sim.fire takes them; music mode will); the Pattern select
 // makes them from a pattern:
-//   random  a cell at random among the unlit, Groups a Period, each wait 0.5 to 1.5 of that (the
+//   random  a cell at random among the unlit, Fire rate a minute, each wait 0.5 to 1.5 of the mean (the
 //           grid's groups, today's feel), with its cluster
 //   spiral  the cells along a spiral from the floor's middle out (an ellipse on the Tank's long floor),
 //           one after another with its cluster, then back in, so the hot globs rise as a trail
@@ -18,7 +18,7 @@
 // cells meeting at a corner), 7 (a ring round it), 19 (two rings).
 
 export const PATTERNS = [['random', 'Random'], ['spiral', 'Spiral'], ['ring', 'Ring'], ['wave', 'Wave'], ['chase', 'Chase'], ['off', 'Off (fire() only)']]
-// firings a second at Pattern speed 1 (random's from Groups and Period instead): a firing every 3 s
+// firings a second each pattern had at Pattern speed 1 before Fire rate (for old links): a firing every 3 s
 // along a spiral or the rim, so two or three globs are on their way up at once (each takes about 10 s
 // to pinch off and rise); first tried at 1 a second with a cluster of 7, which lit 70 cells at a time
 // on a floor of 63 at Grain 100 and lifted the whole pool
@@ -104,11 +104,13 @@ export function patternCells (L, name, k, cluster, rnd, lit = () => false) {
   return clusterOf(L, centre, cluster)
 }
 
-// The wait before the next firing, lava seconds. o: { pattern, speed, heatSpots (Period), groups }
+// The wait before the next firing, lava seconds. o.rate: firings a minute (Fire rate), the same for
+// every pattern; random's waits drawn 0.5 to 1.5 of the mean, the others even. Until 2026-11-20 the rate
+// was three knobs, Groups over Period times Pattern speed for random and PATTERN_RATES times Pattern
+// speed for the rest (main.js turns an old link's into Fire rate)
 export function patternWait (name, o, rnd) {
-  const speed = Math.max(1e-3, o.speed ?? 1)
-  if (name === 'random' || !(name in PATTERN_RATES)) return o.heatSpots / Math.max(1e-3, o.groups) * (0.5 + rnd()) / speed
-  return 1 / (PATTERN_RATES[name] * speed)
+  const mean = 60 / Math.max(0.01, o.rate ?? 5)
+  return name === 'random' || !(name in PATTERN_RATES) ? mean * (0.5 + rnd()) : mean
 }
 
 // A pattern's firings from lava time from to to, as the plain list (for anything that wants the whole
