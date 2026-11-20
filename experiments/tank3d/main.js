@@ -144,6 +144,8 @@ const defaults = {
   debug: 'off',
   // Sparse field (render.js BRICKS_WGSL): the field's passes skip the 4 voxel bricks nothing was splatted near; the same field to the bit
   sparse: true,
+  // Skip levels (render.js COARSE_UP_WGSL): the march crosses empty water in blocks of 4 voxels (1), up to 8 (2) or up to 16 (3)
+  skipLevels: 3,
   paused: false
 }
 // The Debug view's choices: the number render.js takes, the panel's name, and the legend
@@ -415,6 +417,7 @@ export async function start () {
   drawRow.className = 'modes'
   drawRow.append(toggle('Sparse field', 'sparse', null, 'The field built only near the lava: the splat marks the 4 voxel bricks it writes, and the resolve, the coarse max and the halving skip the rest (85% of the volume is empty water), the accumulation cleared only where it was written. The same field to the bit (?sparse=0 the old way, for A/B)'))
   panel.append(drawRow)
+  slider('Skip levels', 'skipLevels', 1, 3, 1, null, 'The march crosses empty water in blocks of up to 4 voxels (1, the old way), 8 (2) or 16 (3): fewer steps for a ray through nothing; the picture the same (?skipLevels=)')
   select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
   select('Debug view', 'debug', Object.entries(DEBUG_VIEWS).map(([k, v]) => [k, v[1]]), () => showDebug())
   controls.debug.row.title = 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat or band): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles. Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()'
@@ -516,7 +519,7 @@ export async function start () {
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
-  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
+  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, skipLevels: opts.skipLevels, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
   let last = performance.now()
   let frame = 0
   let running = true

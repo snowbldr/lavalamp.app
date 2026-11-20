@@ -276,6 +276,25 @@ ${sparse ? BRICKS_WGSL : ''}
   textureStore(coarse, id, vec4f(m, 0.0, 0.0, 1.0));
 }
 `
+// Skip levels: the coarse max's own coarse maxes, 2 by 2 by 2 (8 voxel blocks) and again (16), so the
+// march crosses empty water in bigger strides (MARCH_WGSL march). The Debug view's first numbers: 13 of
+// a pixel's 19 steps were 4 voxel skips.
+const COARSE_UP_WGSL = /* wgsl */`
+@group(0) @binding(0) var src: texture_3d<f32>;
+@group(0) @binding(1) var dst: texture_storage_3d<r32float, write>;
+@compute @workgroup_size(4, 4, 4) fn up(@builtin(global_invocation_id) id: vec3u) {
+  let dd = vec3i(textureDimensions(dst));
+  let p = vec3i(id);
+  if (any(p >= dd)) { return; }
+  let sd = vec3i(textureDimensions(src));
+  var m = 0.0;
+  for (var k = 0; k < 8; k++) {
+    let q = min(2 * p + vec3i(k & 1, (k >> 1) & 1, k >> 2), sd - 1);
+    m = max(m, textureLoad(src, q, 0).x);
+  }
+  textureStore(dst, p, vec4f(m, 0.0, 0.0, 1.0));
+}
+`
 // Round droplets' gate (MARCH_WGSL cut): the coarse max over each block and its 26 neighbours, read
 // filtered, so wherever it is low there is no bigger lava within a block or so, and it changes smoothly
 // from block to block (a gate read per block left a seam where a piece crossed two).
@@ -382,6 +401,7 @@ struct U {
   cyl: vec4f,     // cylinder height, depth span, smooth, 0
   fbox0: vec4f, fbox1: vec4f, // the field's box, for Peek
   pl: array<vec4f, 6>,
+  ext: vec4f,     // x: Skip levels (1 the 4 voxel blocks alone, 2 and 8, 3 and 16)
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var fieldT: texture_3d<f32>;
@@ -389,6 +409,8 @@ struct U {
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var smoothT: texture_3d<f32>;
 @group(0) @binding(5) var gateT: texture_3d<f32>;
+@group(0) @binding(10) var coarse2T: texture_3d<f32>;
+@group(0) @binding(11) var coarse3T: texture_3d<f32>;
 ${debug ? DEBUG_WGSL : ''}
 
 struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
@@ -592,12 +614,24 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
     if (t > tEnd) { break; }
     let g = og + d * t;
     let cv = vec3i(floor(g / block));
-    if (all(cv >= vec3i(0)) && all(cv < cdim) && skip(cv, iso, drops)) {
-      let bmin = vec3f(cv) * block;
+    // the biggest empty block here: 16 or 8 voxels (Skip levels) under the iso, or under it less 0.1
+    // where a droplet may be (every 4 voxel block in it would be skipped), else the 4 voxel block by skip
+    var bs = 0.0;
+    var bmin = vec3f(0.0);
+    if (all(cv >= vec3i(0)) && all(cv < cdim)) {
+      if (u.ext.x > 1.5) {
+        let lim = select(iso, iso - 0.1, drops);
+        let c3 = cv / 4;
+        if (u.ext.x > 2.5 && textureLoad(coarse3T, c3, 0).x < lim) { bs = 16.0; bmin = vec3f(c3) * 16.0; }
+        else { let c2 = cv / 2; if (textureLoad(coarse2T, c2, 0).x < lim) { bs = 8.0; bmin = vec3f(c2) * 8.0; } }
+      }
+      if (bs == 0.0 && skip(cv, iso, drops)) { bs = block; bmin = vec3f(cv) * block; }
+    }
+    if (bs > 0.0) {
       // the far face by inv's sign, not d's: a ray with d.y exactly 0 (the middle row of a view an odd
       // number of pixels high, 1255 on Robert's screen) has inv.y = +1e6 and the low face behind it, so
       // every skip was 0.02 voxels and the ray gave up before the lava: a dark line across the middle
-      let tx = (select(bmin, bmin + block, inv > vec3f(0.0)) - g) * inv;
+      let tx = (select(bmin, bmin + bs, inv > vec3f(0.0)) - g) * inv;
       if (d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; h.pkK = k1; }
       d0 = -1.0; d1 = -1.0;
       ${debug ? 'dSkip();' : ''}
@@ -968,6 +1002,7 @@ export function createRenderer (device, format) {
   }
   const blurPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(BLUR_WGSL, 'blur'), entryPoint: 'blur' } })
   const coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(coarseWGSL(false), 'coarse'), entryPoint: 'coarsen' } })
+  const upPipeC = device.createComputePipeline({ layout: 'auto', compute: { module: mod(COARSE_UP_WGSL, 'skip levels'), entryPoint: 'up' } })
   const gatePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(GATE_WGSL, 'gate'), entryPoint: 'dilate' } })
   const marchModule = mod(marchWGSL(false), 'march')
   const marchPipe = device.createRenderPipeline({
@@ -989,7 +1024,7 @@ export function createRenderer (device, format) {
   const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const blurBufs = [0, 1, 2].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
-  const viewBuf = device.createBuffer({ size: 18 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  const viewBuf = device.createBuffer({ size: 19 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   let state = null
   // Debug view: its pipelines, made the first time a view is chosen (render.js DEBUG_WGSL); the
   // per field buffers in state.debug, made with them
@@ -1015,7 +1050,7 @@ export function createRenderer (device, format) {
     const cnt = device.createBuffer({ size: 4 * V, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
     s.owned.push(cnt)
     const splatBG = s.sparse.map(sb => device.createBindGroup({ layout: P.splat.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: s.sim.posBuf } }, { binding: 2, resource: { buffer: s.racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: s.sim.densBuf } }, { binding: 5, resource: { buffer: cnt } }, { binding: 6, resource: { buffer: s.sim.buffers.GF } }, { binding: 7, resource: { buffer: P.dsp } }, { binding: 8, resource: { buffer: sb.bricks } }] }))
-    const marchWith = shade => device.createBindGroup({ layout: P.march.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: s.fieldTex.createView() }, { binding: 2, resource: s.coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: s.gateTex.createView() }, { binding: 6, resource: { buffer: P.dbu } }, { binding: 7, resource: { buffer: P.stats } }, { binding: 8, resource: { buffer: cnt } }] })
+    const marchWith = shade => device.createBindGroup({ layout: P.march.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: s.fieldTex.createView() }, { binding: 2, resource: s.coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: s.gateTex.createView() }, { binding: 10, resource: s.coarse2Tex.createView() }, { binding: 11, resource: s.coarse3Tex.createView() }, { binding: 6, resource: { buffer: P.dbu } }, { binding: 7, resource: { buffer: P.stats } }, { binding: 8, resource: { buffer: cnt } }] })
     s.debug = { cnt, V, splatBG, marchBG: marchWith(s.fieldTex), marchSmoothBG: marchWith(s.smoothTex) }
     return s.debug
   }
@@ -1045,6 +1080,13 @@ export function createRenderer (device, format) {
     const halfBG = device.createBindGroup({ layout: halfPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: blurB.createView() }] })
     const blurBG = [[blurB, blurA], [blurA, blurB], [blurB, smoothTex]].map(([a, b], k) => device.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: blurBufs[k] } }, { binding: 1, resource: a.createView() }, { binding: 2, resource: b.createView() }] }))
     const coarseBG = device.createBindGroup({ layout: coarsePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: coarseTex.createView() }] })
+    // Skip levels' pyramid (COARSE_UP_WGSL)
+    const c2d = [cx, cy, cz].map(d => Math.ceil(d / 2))
+    const c3d = c2d.map(d => Math.ceil(d / 2))
+    const coarse2Tex = device.createTexture({ dimension: '3d', size: c2d, format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
+    const coarse3Tex = device.createTexture({ dimension: '3d', size: c3d, format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
+    const up2BG = device.createBindGroup({ layout: upPipeC.getBindGroupLayout(0), entries: [{ binding: 0, resource: coarseTex.createView() }, { binding: 1, resource: coarse2Tex.createView() }] })
+    const up3BG = device.createBindGroup({ layout: upPipeC.getBindGroupLayout(0), entries: [{ binding: 0, resource: coarse2Tex.createView() }, { binding: 1, resource: coarse3Tex.createView() }] })
     const gateBG = device.createBindGroup({ layout: gatePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: coarseTex.createView() }, { binding: 1, resource: gateTex.createView() }] })
     const bricks = [0, 1].map(() => device.createBuffer({ size: 4 * cx * cy * cz, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
     const ent = (b, r) => ({ binding: b, resource: r.createView ? r.createView() : { buffer: r } })
@@ -1060,10 +1102,10 @@ export function createRenderer (device, format) {
         coarseBG: [0, 1].map(f => device.createBindGroup({ layout: sp.coarse.getBindGroupLayout(0), entries: [ent(0, fieldTex), ent(1, coarseTex), ...masks(f)] }))
       }
     })
-    const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: gateTex.createView() }] })
+    const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: gateTex.createView() }, { binding: 10, resource: coarse2Tex.createView() }, { binding: 11, resource: coarse3Tex.createView() }] })
     const marchBG = marchWith(fieldTex)
     const marchSmoothBG = marchWith(smoothTex)
-    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, debug: null, sparse, parity: 0, sparseOK: false, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB, ...bricks] }
+    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, coarse2Tex, coarse3Tex, up2BG, up3BG, c2d, c3d, debug: null, sparse, parity: 0, sparseOK: false, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, coarse2Tex, coarse3Tex, smoothTex, blurA, blurB, ...bricks] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, 0]))
   }
   // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
@@ -1121,6 +1163,8 @@ export function createRenderer (device, format) {
       field.run(coarsePipe, s.coarseBG, 'coarse max', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
     }
     field.run(gatePipe, s.gateBG, 'gate', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    field.run(upPipeC, s.up2BG, 'skip levels', ...s.c2d.map(d => Math.ceil(d / 4)))
+    field.run(upPipeC, s.up3BG, 'skip levels', ...s.c3d.map(d => Math.ceil(d / 4)))
     if (s.blur[1] > 0) {
       const [hx, hy, hz] = s.hd.map(d => Math.ceil(d / 4))
       if (sparse) field.run(sp.half, sb.halfBG[force], 'halve', hx, hy, hz)
@@ -1143,7 +1187,7 @@ export function createRenderer (device, format) {
     const scaled = size && (size.scale < 1 || fxaa)
     const tw = scaled ? Math.max(1, Math.round(size.w * size.scale)) : (size ? size.w : 1)
     const th = scaled ? Math.max(1, Math.round(size.h * size.scale)) : (size ? size.h : 1)
-    const uf = new Float32Array(18 * 4)
+    const uf = new Float32Array(19 * 4)
     uf.set([...c.pos, o.roundDrops ?? 1, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, c.shift || 0,
       ...s.origin, s.vox, s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
@@ -1152,6 +1196,7 @@ export function createRenderer (device, format) {
       geo.kind === 'cylinder' ? geo.height : geo.ceilMax - geo.floorMin, geo.depthSpan, o.smooth || 0, 2 * c.tanHalf / th * (o.aaWidth || 1),
       ...s.origin, aa === 1 || aa === 2 ? aa : 0, ...s.origin.map((v, i) => v + [s.rx, s.ry, s.rz][i] * s.vox), th])
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
+    uf.set([o.skipLevels ?? 3, 0, 0, 0], 72)
     device.queue.writeBuffer(viewBuf, 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
     let target = view
