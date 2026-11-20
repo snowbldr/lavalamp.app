@@ -128,6 +128,18 @@ const defaults = {
   mergeRatio: HYBRID_DEFAULTS.ratio,
   mergeDepth: HYBRID_DEFAULTS.mergeDepth,
   mergeHeat: HYBRID_DEFAULTS.mergeHeat, // the most a merging particle's temperature may differ from its group's first, of gravity
+  // Calm merge (sim.js calmCells): the band merged too where the lava is calm, split back ahead of the
+  // pointer. Calm speed and Calm shear in spacings a second, Calm thickness of the cells round full;
+  // Calm reach the pointer's reach, of Touch's radius, and Calm lead the seconds of its motion ahead
+  calm: HYBRID_DEFAULTS.calm,
+  // Deep tier (sim.js mergeCalm): with Merge, the lava Tier depth cells or more from the band merged a cell to one particle
+  tier: HYBRID_DEFAULTS.tier,
+  tierDepth: HYBRID_DEFAULTS.tierDepth,
+  calmSpeed: HYBRID_DEFAULTS.calmSpeed,
+  calmShear: HYBRID_DEFAULTS.calmShear,
+  calmThick: HYBRID_DEFAULTS.calmThick,
+  calmReach: 2,
+  calmLead: 0.3,
   // the band's walks (sim.js, the fast grid only): the first density summed in the list's build
   // (Fused), the kick and viscosity in one walk (One walk), the list's reach in kernel radii (List
   // reach, was 1.05), the relaxation's iterations a step (Band iterations)
@@ -253,6 +265,8 @@ export async function start () {
   // carries it with the drag, right (or control) drag heats. Peek: drag orbits, shift drag cuts,
   // the wheel zooms.
   const tool = { mode: null, x: 0, y: 0, vel: [0, 0, 0], t: 0 }
+  // the pointer over the canvas with no button down (Calm merge splits the lava ahead of it)
+  const hover = { on: false, x: 0, y: 0, vel: [0, 0, 0], t: 0 }
   canvas.addEventListener('contextmenu', e => e.preventDefault())
   canvas.addEventListener('pointerdown', e => {
     try { canvas.setPointerCapture(e.pointerId) } catch (err) {}
@@ -260,7 +274,20 @@ export async function start () {
     tool.mode = opts.peek ? (e.shiftKey ? 'push' : heat ? 'heat' : 'orbit') : heat ? 'heat' : 'push'
     tool.x = e.clientX; tool.y = e.clientY; tool.vel = [0, 0, 0]; tool.t = performance.now()
   })
+  // a drag's (or a hover's) velocity at the container's middle depth, in lava time
+  function dragVel (dx, dy, dtMs) {
+    const c = camera()
+    const mid = geo.kind === 'cylinder' ? geo.dist : geo.L + geo.depth / 2
+    const k = mid * 2 * c.tanHalf / canvas.getBoundingClientRect().height
+    const dt = Math.max(1e-3, dtMs / 1000)
+    return add(c.right.map(x => x * dx * k), c.up, -dy * k).map(x => x / dt / Math.max(0.05, opts.pace))
+  }
   canvas.addEventListener('pointermove', e => {
+    if (!tool.mode && e.pointerType === 'mouse') {
+      const now = performance.now()
+      if (hover.on) { const v = dragVel(e.clientX - hover.x, e.clientY - hover.y, now - hover.t); hover.vel = hover.vel.map((a, i) => a * 0.5 + v[i] * 0.5) }
+      Object.assign(hover, { on: true, x: e.clientX, y: e.clientY, t: now })
+    }
     if (!tool.mode) return
     const dx = e.clientX - tool.x
     const dy = e.clientY - tool.y
@@ -269,12 +296,7 @@ export async function start () {
       orbitCam.yaw -= dx * 0.008
       orbitCam.pitch = Math.max(-1.5, Math.min(1.5, orbitCam.pitch + dy * 0.006))
     } else {
-      // the drag as a velocity at the container's middle depth, in lava time
-      const c = camera()
-      const mid = geo.kind === 'cylinder' ? geo.dist : geo.L + geo.depth / 2
-      const k = mid * 2 * c.tanHalf / canvas.getBoundingClientRect().height
-      const dt = Math.max(1e-3, (now - tool.t) / 1000)
-      const v = add(c.right.map(x => x * dx * k), c.up, -dy * k).map(x => x / dt / Math.max(0.05, opts.pace))
+      const v = dragVel(dx, dy, now - tool.t)
       tool.vel = tool.vel.map((a, i) => a * 0.5 + v[i] * 0.5)
     }
     tool.x = e.clientX; tool.y = e.clientY; tool.t = now
@@ -282,15 +304,27 @@ export async function start () {
   const lift = () => { tool.mode = null }
   canvas.addEventListener('pointerup', lift)
   canvas.addEventListener('pointercancel', lift)
+  canvas.addEventListener('pointerleave', () => { hover.on = false })
   canvas.addEventListener('wheel', e => {
     if (!opts.peek) return
     e.preventDefault()
     orbitCam.dist *= Math.exp(e.deltaY * 0.0012)
   }, { passive: false })
+  // Calm merge's reach round a touch (sim.js calmCells): Calm reach of its radius, and its speed (on
+  // the screen, in wall seconds) times Calm lead ahead, so the lava is split before the pointer lands
+  const reachOf = (v, radius) => radius * opts.calmReach + Math.hypot(...v) * opts.pace * opts.calmLead
   function touches (c) {
-    if (!tool.mode || tool.mode === 'orbit') return []
+    const radius = geo.refH * opts.touch
+    if (!tool.mode || tool.mode === 'orbit') {
+      if (!hover.on || !opts.calm || opts.sim !== 'flip') return []
+      const r = rayAt(c, hover.x, hover.y)
+      const v = hover.vel.map(v => Math.max(-3000, Math.min(3000, v)))
+      hover.vel = hover.vel.map(v => v * 0.8)
+      return [{ o: r.o, d: r.d, v, radius, mode: 0, strength: 0, reach: reachOf(v, radius) }]
+    }
     const r = rayAt(c, tool.x, tool.y)
-    const t = { o: r.o, d: r.d, v: tool.vel.map(v => Math.max(-3000, Math.min(3000, v))), radius: geo.refH * opts.touch, mode: tool.mode === 'push' ? 1 : 2, strength: 1 }
+    const t = { o: r.o, d: r.d, v: tool.vel.map(v => Math.max(-3000, Math.min(3000, v))), radius, mode: tool.mode === 'push' ? 1 : 2, strength: 1 }
+    t.reach = reachOf(t.v, radius)
     tool.vel = tool.vel.map(v => v * 0.8)
     return [t]
   }
@@ -470,6 +504,16 @@ export async function start () {
   select('Ratio', 'mergeRatio', [[2, '2 to 1'], [4, '4 to 1'], [8, '8 to 1']], null)
   slider('Merge depth', 'mergeDepth', 0, 4, 1, null, 'Merge: particles merge this many cells and two more from the surface band, and split back at this many; deeper keeps more of the lava full size')
   slider('Merge heat', 'mergeHeat', 0, 0.5, 0.01, null, 'Merge: only lava this close in temperature (of gravity, the temperature that floats) merges, so a hot thread rising through the pool keeps its lift')
+  select('Calm merge', 'calm', [[false, 'off'], [true, 'on']], null)
+  controls.calm.row.title = 'The band merged Ratio to one too where the lava is calm (slow, not sheared, thick, the pointer far), so the surface is coarse where nothing happens to it, and split back to units ahead of the pointer or when it moves, thins or shears; with Merge on the deep bulk merges as before (?calm=1)'
+  slider('Calm speed', 'calmSpeed', 0, 10, 0.1, null, 'Calm merge: lava slower than this, spacings a second (its cell\'s mean move this step), merges; twice it splits (?calmSpeed=)')
+  slider('Calm shear', 'calmShear', 0, 10, 0.1, null, 'Calm merge: no next cell\'s mean move off this cell\'s by more than this, spacings a second (a velocity gradient over a cell, so a stretch or a shear); twice it splits (?calmShear=)')
+  slider('Calm thick', 'calmThick', 0, 1, 0.05, null, 'Calm merge: the cells round (3 by 3 by 3) full by this much on average, so a flat pool top (about a half) merges and a thread, a neck or a droplet stays fine; three quarters of it splits (?calmThick=)')
+  slider('Calm reach', 'calmReach', 0.5, 6, 0.1, null, 'Calm merge: the lava within this many Touch radii of the pointer (hovering too) stays fine, and merges at half again (?calmReach=)')
+  slider('Calm lead', 'calmLead', 0, 2, 0.05, null, 'Calm merge: the pointer\'s reach grows by its speed times this many seconds, so lava is split before the pointer gets there (?calmLead=)')
+  select('Deep tier', 'tier', [[false, 'off'], [true, 'a cell as one']], null)
+  controls.tier.row.title = 'With Merge: the lava Tier depth cells or more inside the band merged a whole cell (about 17 particles, at most 64) to one particle, split back to units a cell nearer the band (?tier=1)'
+  slider('Tier depth', 'tierDepth', 2, 6, 1, null, 'Deep tier: cells from the band where a cell\'s lava merges to one; split back at one less (?tierDepth=)')
   const walkRow = document.createElement('div')
   walkRow.className = 'modes'
   walkRow.append(
@@ -484,7 +528,7 @@ export async function start () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
-    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat', 'walks', 'skin', 'bandIters']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
+    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat', 'calm', 'calmSpeed', 'calmShear', 'calmThick', 'calmReach', 'calmLead', 'tier', 'tierDepth', 'walks', 'skin', 'bandIters']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
     for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
     for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
     controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
@@ -517,7 +561,7 @@ export async function start () {
 
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
@@ -1012,6 +1056,24 @@ export async function start () {
     out.sort((a, b) => b.n - a.n)
     return { free: free.length, pieces: out }
   }
+  // The particles by class (FLIP N RELAX, for measuring Merge and Calm merge): live (a free slot is
+  // not), the band (relaxed), unit bulk, and merged by mass; lava is the units they carry (sim.n)
+  async function classes () {
+    const s = sim
+    const mass = await s.readMass()
+    const h = s.readHybrid ? await s.readHybrid() : null
+    const out = { nominal: s.n, live: 0, band: 0, bulk: 0, merged: {}, lava: 0 }
+    for (let i = 0; i < s.n; i++) {
+      const m = mass[i]
+      if (!(m > 0)) continue
+      out.live++; out.lava += m
+      if (m > 1) { out.merged[m] = (out.merged[m] || 0) + 1; continue }
+      if (h && h.flags[i] > 0.5) out.bulk++; else out.band++
+    }
+    out.liveShare = +(out.live / s.n).toFixed(3)
+    out.bandShare = +(out.band / s.n).toFixed(3)
+    return out
+  }
   // A trial: a fresh lamp with `changes`, lava time run as fast as the GPU finishes it (ten steps a
   // submission, each waited for: never more than one submission in flight), sampled every `every`
   // lava seconds: the pieces, the counters, the lava out of view. Draws nothing.
@@ -1204,6 +1266,7 @@ export async function start () {
     profile,
     benchFrames,
     aloneTimes,
+    classes,
     device,
     opts, defaults, hidden, benchPasses, orbitCam, camera, renderer,
     get sim () { return sim },

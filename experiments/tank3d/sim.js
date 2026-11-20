@@ -89,6 +89,17 @@
 // the live particles 14 to 24%, but the step is no faster by the measure (189k: 4.91 against 5.03 ms
 // in one quiet round, noise either way on a busy GPU): the cost is the band's walks, which merging
 // the deep bulk does not touch, and the draw's splat does the same work over a wider footprint.
+//
+// Calm merge (calmCells, mergeCalm; off by default) and Deep tier: toward 90% fewer particles (Robert:
+// "try to aim for 90% less particles?"). The band itself merges where the lava is calm, the pots' lava
+// too, ahead of the pointer everything splits, and with Deep tier a cell deep in the bulk is one particle.
+// Measured (FLIP N RELAX, 2560x1294, seed 1, Calm speed and shear 6, Merge and Deep tier on): live
+// particles 156k to 60 to 62k, 194k to 70 to 73k, 247k to 63 to 71k (61 to 75% fewer); the step 4.0 to
+// 4.2 against 3.0 ms, 4.6 to 4.8 against 3.4 to 3.6, 5.0 to 5.3 against 3.4 to 3.8. Mass exact, heat to
+// 4 in ten million with the heating off. Against it: the merged surface is lumpy where it is coarse, the
+// units beside merged ones move 1.5 to 4 times as much a step, and the lamp runs colder (mean
+// temperature 125 against 150, seed 1), its cause not found. The rest of the way to 90% is the lava that
+// moves: a rising column or a sheared pool stays fine, and merging it is a look Robert has to judge.
 
 import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot, potExtent } from './pots.js'
 import { SPACING } from './geometry.js'
@@ -148,10 +159,13 @@ struct Params {
   pad0: u32, byReach: u32, bandR: f32, potBulk: f32,
   merge: u32, ratio: u32, mergeDepth: f32, listed: u32,
   nbCap: u32, mergeHeat: f32, walks: u32, skin: f32,
+  calm: u32, calmSpeed: f32, calmShear: f32, calmThick: f32,
+  deep: u32, tier: u32, tierDepth: f32, pad1: f32,
 }
 struct Geo { n: array<vec4f, 6>, t1: array<vec4f, 6>, t2: array<vec4f, 6>, lines: vec4f }
 struct Element { x: f32, z: f32, radius: f32, half: f32, heat: f32, glow: f32, halfZ: f32, pot: f32 }
-struct Touch { o: vec4f, d: vec4f, v: vec4f, mode: u32, strength: f32, heat: f32, pad: f32 }
+// mode 0: the pointer hovering (Calm merge's reach only, no push); reach: Calm merge splits within it (main.js touches)
+struct Touch { o: vec4f, d: vec4f, v: vec4f, mode: u32, strength: f32, heat: f32, reach: f32 }
 struct World { el: array<Element, ${MAX_ELEMENTS}>, t: array<Touch, ${MAX_TOUCHES}> }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -184,6 +198,9 @@ fn HOME(i: u32) -> u32 { return 5u * P.capacity + i; } // the pot a particle is 
 // slot, kept at GRAVE and skipped by every pass and by the draw)
 fn MASS(i: u32) -> u32 { return 6u * P.capacity + i; }
 const GRAVE = vec4f(0.0, -1e7, 0.0, 0.0);
+// a neighbour's lava in the band's sums: with Merge a merged particle counts as the units it carries
+// (Calm merge puts merged particles beside the band); without, 1 and no read
+fn mOf(j: u32) -> f32 { if (P.merge == 0u) { return 1.0; } return F[MASS(j)]; }
 fn CELLOF(i: u32) -> u32 { return i; }
 fn SORTED(i: u32) -> u32 { return P.capacity + i; }
 fn CELLSTART(c: u32) -> u32 { return 2u * P.capacity + c; }
@@ -495,6 +512,7 @@ fn driftOne(i: u32) -> vec4f {
   if (home < 0.0) {
     for (var k = 0u; k < P.touches; k++) {
       let tc = W.t[k];
+      if (tc.mode == 0u) { continue; }
       let rel = p - tc.o.xyz;
       let along = dot(rel, tc.d.xyz);
       if (along <= 0.0) { continue; }
@@ -636,8 +654,9 @@ ${neighbours(`
         let r = length(V[POS(j)].xyz - p);
         if (r >= P.radius) { continue; }
         let g = 1.0 - r / P.radius;
-        d += g * g;
-        dn += g * g * g;`)}
+        let mj = mOf(j);
+        d += mj * g * g;
+        dn += mj * g * g * g;`)}
   densityEnd(i, p, d, dn);
 }
 // the density's sums (the neighbours') to its pressures, the glass's share added
@@ -673,8 +692,9 @@ ${neighbours(`
         if (r >= P.radius || r == 0.0) { continue; }
         let g = 1.0 - r / P.radius;
         let u = dv / r;
-        own += u * ((pi * g + ni * g * g) * dt2);
-        pushed -= u * ((F[PRESS(j)] * g + F[NEAR(j)] * g * g) * dt2) * P.share;`)}
+        let mj = mOf(j);
+        own += u * ((pi * g + ni * g * g) * dt2 * mj);
+        pushed -= u * ((F[PRESS(j)] * g + F[NEAR(j)] * g * g) * dt2 * mj) * P.share;`)}
   if (F[HOME(i)] < 0.0) { let gs = glass(p, pi, ni); own += gs.s; pushed -= gs.s * P.share; }
   var delta = (pushed - own) * P.jacobi;
   let prev = V[DELTA(i)].xyz;
@@ -727,8 +747,9 @@ ${neighbours(`
           let r = length(pj - p);
           if (r >= P.radius) { continue; }
           let g = 1.0 - r / P.radius;
-          sum += g * (pj - V[PX(j)].xyz);
-          weight += g;`)}
+          let mj = mOf(j);
+          sum += g * mj * (pj - V[PX(j)].xyz);
+          weight += g * mj;`)}
     v += sum / weight / P.dt * P.kick * P.jacobi;
     let speed = length(v);
     let limit = P.cap * P.gravity;
@@ -767,19 +788,20 @@ ${neighbours(`
         let r = length(dv);
         if (r >= P.radius) { continue; }
         var g = 1.0 - r / P.radius;
+        let mj = mOf(j);
         if (visc && r > 0.0) {
           let u = dv / r;
           let approach = dot(vi - V[VEL(j)].xyz, u);
           if (approach > 0.0) {
-            let w = min(1.0, P.dt * g * P.viscosity) * 0.5;
+            let w = min(1.0, P.dt * g * P.viscosity) * 0.5 * mj;
             impulse += w * approach * u;
             total += w;
           }
         }
         let other = F[HOME(j)];
         if (home >= 0.0 && other >= 0.0 && other != home) { g *= P.glass; }
-        weight += g;
-        heat += g * F[TEMP(j)];`)}
+        weight += g * mj;
+        heat += g * mj * F[TEMP(j)];`)}
   if (total > 0.0) { v -= impulse * ((1.0 - exp(-total)) / total); }
   V[VELOUT(i)] = vec4f(v, 0.0);
   let around = select(t, heat / weight, weight > 0.0);
@@ -816,20 +838,21 @@ ${neighbours(`
         let r = length(dv);
         if (r >= P.radius) { continue; }
         var g = 1.0 - r / P.radius;
-        if (kicks) { ksum += g * (pj.xyz - V[PX(j)].xyz); kw += g; }
+        let mj = mOf(j);
+        if (kicks) { ksum += g * mj * (pj.xyz - V[PX(j)].xyz); kw += g * mj; }
         if (visc && r > 0.0) {
           let u = dv / r;
           let approach = dot(vi - V[VEL(j)].xyz, u);
           if (approach > 0.0) {
-            let w = min(1.0, P.dt * g * P.viscosity) * 0.5;
+            let w = min(1.0, P.dt * g * P.viscosity) * 0.5 * mj;
             impulse += w * approach * u;
             total += w;
           }
         }
         let other = F[HOME(j)];
         if (home >= 0.0 && other >= 0.0 && other != home) { g *= P.glass; }
-        weight += g;
-        heat += g * pj.w;`)}
+        weight += g * mj;
+        heat += g * mj * pj.w;`)}
   var v = vi;
   if (kicks) {
     v += ksum / kw / P.dt * P.kick * P.jacobi;
@@ -930,7 +953,7 @@ fn nbrBuild(@builtin(global_invocation_id) id: vec3u) {
         if (j == i) { continue; }
         let r = length(V[POS(j)].xyz - p);
         if (r >= reach) { continue; }
-        if (r < P.radius) { let g = 1.0 - r / P.radius; d += g * g; dn += g * g * g; }
+        if (r < P.radius) { let g = 1.0 - r / P.radius; let mj = mOf(j); d += mj * g * g; dn += mj * g * g * g; }
         if (listed && m < ${MAXN}u) { NB[m * P.nbCap + id.x] = j; }
         m++;
       }
@@ -972,6 +995,8 @@ fn GF_FLAG(i: u32) -> u32 { return 14u * NN() + i; }
 // the cells' support for Band by reach: of the rest packing, at most 1, in the open tank; 2 solid; 3 plus it in a pot
 fn GF_SUP(k: u32) -> u32 { return 14u * NN() + P.capacity + 1u + k; }
 fn GF_DIST(k: u32) -> u32 { return 15u * NN() + P.capacity + 1u + k; } // Merge: cells (6 neighbour steps) from the band, at most DEEP
+fn GF_MOVE(k: u32) -> u32 { return 17u * NN() + P.capacity + 1u + 3u * k; } // Calm merge: the cell's mean move this step, xyz
+fn GF_CALM(k: u32) -> u32 { return 16u * NN() + P.capacity + 1u + k; } // Calm merge: 2 calm enough to merge in, 1 to stay merged, 0 neither
 const DEEP = 15.0;
 fn bulk(i: u32) -> bool { return P.hyb == 1u && GF[GF_FLAG(i)] > 0.5; }
 
@@ -1294,6 +1319,11 @@ fn erode(@builtin(global_invocation_id) id: vec3u) {
 }
 const CUBE = array<vec3f, 8>(vec3f(1.0, 1.0, 1.0), vec3f(-1.0, -1.0, -1.0), vec3f(1.0, -1.0, -1.0), vec3f(-1.0, 1.0, 1.0),
   vec3f(-1.0, 1.0, -1.0), vec3f(1.0, -1.0, 1.0), vec3f(-1.0, -1.0, 1.0), vec3f(1.0, 1.0, -1.0));
+fn lattice(k: u32, n: u32) -> vec3f {
+  let n3 = n * n * n;
+  let q = (k * 7u) % n3; // 7 is prime to 27, 64 and 125
+  return vec3f(f32(q % n), f32((q / n) % n), f32(q / (n * n))) - 0.5 * f32(n - 1u);
+}
 @compute @workgroup_size(${WG})
 fn split(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
@@ -1301,8 +1331,20 @@ fn split(@builtin(global_invocation_id) id: vec3u) {
   let mass = F[MASS(i)];
   if (mass <= 1.0) { return; }
   let pos = V[POS(i)];
-  var go = P.merge == 0u || GF[GF_FLAG(i)] < 0.5 || F[HOME(i)] >= 0.0;
-  if (!go) { go = GF[GF_DIST(cellIndex(cellOf3(pos.xyz)))] <= P.mergeDepth; }
+  let home = F[HOME(i)];
+  var go = P.merge == 0u || GF[GF_FLAG(i)] < 0.5 || (home >= 0.0 && P.calm == 0u) || litPot(home);
+  if (!go) {
+    let c = cellIndex(cellOf3(pos.xyz));
+    let deep = P.deep == 1u && home < 0.0 && GF[GF_DIST(c)] > P.mergeDepth;
+    let calm = P.calm == 1u && GF[GF_CALM(c)] > 0.5;
+    // Deep tier's (a cell's lava as one) stay a cell inside where they merge; the rest, up to Calm
+    // merge's 2 Ratio - 1, as before
+    let whole = P.tier == 1u && home < 0.0 && GF[GF_DIST(c)] >= P.tierDepth - 1.0;
+    let small = mass < f32(2u * P.ratio) - 0.5;
+    let pointer = P.calm == 1u && GF[GF_CALM(c)] < -0.5; // within the pointer's reach and half again: all split
+    let low = (P.calm == 1u || P.tier == 1u) && byFloor(c);
+    go = pointer || low || !(whole || (small && (deep || calm)));
+  }
   if (!go) { return; }
   let need = u32(mass + 0.5) - 1u;
   let top = atomicSub(&A[FREE_TOP()], need);
@@ -1311,16 +1353,23 @@ fn split(@builtin(global_invocation_id) id: vec3u) {
   let v = V[VEL(i)];
   let prev = V[PREV(i)];
   let t = F[TEMP(i)];
+  // more than 8: a lattice of n by n by n a spacing apart, its first need + 1 points taken in a stride
+  // that spreads them, less their mean, so the middle stays put
+  let nl = u32(ceil(pow(mass - 0.5, 1.0 / 3.0)));
+  // (a group under 8, Calm merge's least, takes the cube's first corners, also less their mean)
+  var mid = vec3f(0.0);
+  for (var k = 0u; k <= need; k++) { mid += select(CUBE[k & 7u] * a, lattice(k, nl) * P.spacing, need >= 8u); }
+  mid /= f32(need + 1u);
   for (var k = 0u; k <= need; k++) {
     let j = select(U[FREE(top - need + k - 1u)], i, k == 0u);
-    let off = CUBE[k & 7u] * a;
+    let off = select(CUBE[k & 7u] * a, lattice(k, nl) * P.spacing, need >= 8u) - mid;
     V[POS(j)] = vec4f(pos.xyz + off, t);
     V[PX(j)] = vec4f(pos.xyz + off, 0.0);
     V[PREV(j)] = vec4f(prev.xyz + off, prev.w);
     V[VEL(j)] = v;
     V[DELTA(j)] = vec4f(0.0);
     F[TEMP(j)] = t;
-    F[HOME(j)] = -1.0;
+    F[HOME(j)] = home; // the merged particle's pot (Calm merge), or -1
     F[MASS(j)] = 1.0;
     F[DENS(j)] = F[DENS(i)]; F[PRESS(j)] = F[PRESS(i)]; F[NEAR(j)] = F[NEAR(i)];
     GF[GF_FLAG(j)] = 1.0;
@@ -1330,14 +1379,19 @@ fn split(@builtin(global_invocation_id) id: vec3u) {
 fn mergeCells(@builtin(global_invocation_id) id: vec3u) {
   let c = id.x;
   if (c >= P.cells || P.merge == 0u) { return; }
-  if (GF[GF_DIST(c)] < P.mergeDepth + 2.0) { return; }
+  let deep = P.deep == 1u && GF[GF_DIST(c)] >= P.mergeDepth + 2.0;
+  let calm = P.calm == 1u && GF[GF_CALM(c)] > 1.5;
+  if (!deep && !calm) { return; }
   let a = U[CELLSTART(c)];
   let b = U[CELLSTART(c + 1u)];
   var group: array<u32, 8>;
   var g = 0u;
   for (var k = a; k < b; k++) {
     let i = U[SORTED(k)];
-    if (F[MASS(i)] != 1.0 || GF[GF_FLAG(i)] < 0.5 || F[HOME(i)] >= 0.0) { continue; }
+    let home = F[HOME(i)];
+    // a calm cell's band merges too, and its lava in a pot (a group in one pot, the pot not lit)
+    if (F[MASS(i)] != 1.0 || (!calm && (GF[GF_FLAG(i)] < 0.5 || home >= 0.0)) || litPot(home)) { continue; }
+    if (g > 0u && home != F[HOME(group[0])]) { continue; }
     // only lava near the group's first one's temperature (Merge heat, of gravity): a hot thread
     // rising through the pool merged with the cold round it lost its lift, and the merged lamp's
     // plumes stalled (free pieces 0.5 against 1.2, falls 11k against 35k a minute)
@@ -1355,13 +1409,175 @@ fn mergeCells(@builtin(global_invocation_id) id: vec3u) {
     pos /= r; prev /= r; vel /= r; t /= r;
     let head = group[0];
     V[POS(head)] = vec4f(pos, t); V[PX(head)] = vec4f(pos, 0.0); V[PREV(head)] = prev; V[VEL(head)] = vec4f(vel, 0.0);
-    F[TEMP(head)] = t; F[MASS(head)] = r;
+    F[TEMP(head)] = t; F[MASS(head)] = r; GF[GF_FLAG(head)] = 1.0;
     for (var m = 1u; m < P.ratio; m++) {
       let j = group[m];
       F[MASS(j)] = 0.0; V[POS(j)] = GRAVE; V[PREV(j)] = GRAVE; GF[GF_FLAG(j)] = 0.0;
       U[FREE(atomicAdd(&A[FREE_TOP()], 1u))] = j;
     }
   }
+}
+
+// Calm merge's and Deep tier's merging (mergeCells is Merge's, kept as it was): in a cell deep in the
+// bulk (Merge), calm (Calm merge) or Deep tier deep (Deep tier), the cell's units that may merge (the
+// bulk's, or any but a lit pot's in a calm cell; one pot or none; within Merge heat of the first's
+// temperature) are fused Ratio at a time, and those left over (under Ratio) into the last one made or
+// a merged particle already there, up to 2 Ratio - 1, or with none there (a calm cell) two or more
+// into one of their own, so a cell does not keep a few units for want of a group. Deep tier: everything in the cell (merged particles too) fused into one, up to TIER_MAX.
+const TIER_MAX = 64.0;
+fn fuse(h: u32, js: ptr<function, array<u32, 48>>, k0: u32, k1: u32) {
+  var M = F[MASS(h)];
+  var pos = V[POS(h)].xyz * M; var prev = V[PREV(h)] * M; var vel = V[VEL(h)].xyz * M; var t = F[TEMP(h)] * M;
+  for (var k = k0; k < k1; k++) {
+    let j = (*js)[k];
+    let m = F[MASS(j)];
+    pos += V[POS(j)].xyz * m; prev += V[PREV(j)] * m; vel += V[VEL(j)].xyz * m; t += F[TEMP(j)] * m;
+    M += m;
+    F[MASS(j)] = 0.0; V[POS(j)] = GRAVE; V[PREV(j)] = GRAVE; GF[GF_FLAG(j)] = 0.0;
+    U[FREE(atomicAdd(&A[FREE_TOP()], 1u))] = j;
+  }
+  pos /= M; prev /= M; vel /= M; t /= M;
+  V[POS(h)] = vec4f(pos, t); V[PX(h)] = vec4f(pos, 0.0); V[PREV(h)] = prev; V[VEL(h)] = vec4f(vel, 0.0);
+  F[TEMP(h)] = t; F[MASS(h)] = M; GF[GF_FLAG(h)] = 1.0;
+}
+@compute @workgroup_size(${WG})
+fn mergeCalm(@builtin(global_invocation_id) id: vec3u) {
+  let c = id.x;
+  if (c >= P.cells || P.merge == 0u) { return; }
+  let dist = GF[GF_DIST(c)];
+  let whole = P.tier == 1u && P.deep == 1u && dist >= P.tierDepth;
+  let deep = P.deep == 1u && dist >= P.mergeDepth + 2.0;
+  let calm = P.calm == 1u && GF[GF_CALM(c)] > 1.5;
+  if ((!deep && !calm && !whole) || (P.calm == 1u && GF[GF_CALM(c)] < -0.5) || byFloor(c)) { return; }
+  var us: array<u32, 48>; // units
+  var ms: array<u32, 48>; // merged
+  var nu = 0u;
+  var nm = 0u;
+  var h0 = 0.0;
+  var t0 = 0.0;
+  var first = true;
+  for (var k = U[CELLSTART(c)]; k < U[CELLSTART(c + 1u)]; k++) {
+    let i = U[SORTED(k)];
+    let m = F[MASS(i)];
+    if (m <= 0.0) { continue; }
+    let home = F[HOME(i)];
+    if ((!calm && (GF[GF_FLAG(i)] < 0.5 || home >= 0.0)) || litPot(home)) { continue; }
+    if (!first && (home != h0 || abs(F[TEMP(i)] - t0) > P.mergeHeat * P.gravity)) { continue; }
+    if (first) { first = false; h0 = home; t0 = F[TEMP(i)]; }
+    if (m == 1.0) { if (nu < 48u) { us[nu] = i; nu++; } } else if (nm < 48u) { ms[nm] = i; nm++; }
+  }
+  if (whole && h0 < 0.0) {
+    // one a cell: into the heaviest... the first merged one, or the first unit
+    var all: array<u32, 48>;
+    var n = 0u;
+    var M = 0.0;
+    var h = 0xffffffffu;
+    if (nm > 0u) { h = ms[0]; M = F[MASS(h)]; }
+    for (var k = select(0u, 1u, nm > 0u); k < nm; k++) { let m = F[MASS(ms[k])]; if (M + m <= TIER_MAX && n < 48u) { all[n] = ms[k]; n++; M += m; } }
+    for (var k = 0u; k < nu; k++) {
+      if (h == 0xffffffffu) { h = us[k]; M = 1.0; continue; }
+      if (M + 1.0 <= TIER_MAX && n < 48u) { all[n] = us[k]; n++; M += 1.0; }
+    }
+    if (h != 0xffffffffu && n > 0u) { fuse(h, &all, 0u, n); }
+    return;
+  }
+  let R = P.ratio;
+  let groups = nu / R;
+  var last = 0xffffffffu;
+  for (var g = 0u; g < groups; g++) { last = us[g * R]; fuse(last, &us, g * R + 1u, g * R + R); }
+  let left = nu - groups * R;
+  if (left == 0u) { return; }
+  let cap = f32(2u * R - 1u);
+  if (last == 0xffffffffu) {
+    for (var k = 0u; k < nm; k++) { if (F[MASS(ms[k])] + f32(left) <= cap) { last = ms[k]; break; } }
+  }
+  if (last != 0xffffffffu && F[MASS(last)] + f32(left) <= cap) { fuse(last, &us, groups * R, nu); return; }
+  // none to join: two or more left over make one of their own (Calm merge, where the surface's cells
+  // hold a few)
+  if (calm && left >= 2u) { fuse(us[groups * R], &us, groups * R + 1u, nu); }
+}
+
+// Calm merge (Robert: "big blobs get fewer particles inside? Big particles would have to shrink back to
+// normal size as they moved toward the edge"; then 90% fewer): the band merged too where the lava is
+// calm, so the surface itself is coarse where nothing happens to it. A cell is calm (GF_CALM 2) when
+// its lava is slow (the mass weighted mean of how fast its particles moved this step under Calm speed),
+// not sheared (no next cell's mean off it by Calm shear or more: a velocity gradient over a cell; a
+// particle's own move is mostly the relaxation's jitter), thick (the cells round it, 3 by 3 by 3,
+// full by Calm thickness on average, so a flat pool top reads about a half and a thread, a neck or a
+// droplet near nothing: they stay fine; a pot's cells count by their fill), and the pointer's reach (each touch's, the
+// pointer hovering too: main.js touches, its velocity times Calm lead ahead of it) at least half again
+// away; within that (GF_CALM -1) every merged particle splits, the deep bulk's and Deep tier's too, and
+// nothing merges. It stays merged at 1: twice the speed and the shear, three quarters of the thickness. A merged particle beside the band is bulk (moved by the grid), and the band's walks
+// count it as the units it carries (mOf), so the relaxation round it sees the same lava. The pots'
+// lava merges too (a group within one pot, its home kept through the split), but never in a lit pot.
+// how fast a particle moved this step (VEL is not it: in the band it is the buoyancy's pull, a cold
+// particle's a steady sink the relaxation holds up)
+fn moved(i: u32) -> vec3f { return (V[POS(i)].xyz - V[PREV(i)].xyz) / P.dt; }
+// a cell within 1.5 cells of the floor's line, either side: Calm merge and Deep tier leave its lava
+// fine, since the floor's heat goes to the lava nearest it (falling as one over the height, and more within
+// a particle size), and a merged particle's middle sits higher than its lowest units. Added when the merged
+// lamp ran colder (mean temperature 128 against 150, seed 1); it did not explain it (125 with it)
+fn byFloor(k: u32) -> bool { let x = P.origin.xyz + (vec3f(cellAt(k)) + 0.5) * P.origin.w; return abs(x.y - floorAt(x.z)) < 1.5 * P.origin.w; }
+fn cellMove(k: u32) -> vec3f { let b = GF_MOVE(k); return vec3f(GF[b], GF[b + 1u], GF[b + 2u]); }
+// The cells' mean move this step (mass weighted), for Calm merge: one particle's move is mostly the
+// relaxation's jitter (about 2 spacings a second in the band), a cell's mean of 17 is the flow
+@compute @workgroup_size(${WG})
+fn cellMotion(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x;
+  if (k >= P.cells) { return; }
+  var vm = vec3f(0.0);
+  var mt = 0.0;
+  for (var j = U[CELLSTART(k)]; j < U[CELLSTART(k + 1u)]; j++) { let i = U[SORTED(j)]; let m = F[MASS(i)]; vm += m * moved(i); mt += m; }
+  vm /= max(mt, 1e-6);
+  let b = GF_MOVE(k);
+  GF[b] = vm.x; GF[b + 1u] = vm.y; GF[b + 2u] = vm.z;
+}
+// a particle in a pot that is lit (its lava about to rise): never merged, split if merged
+fn litPot(home: f32) -> bool {
+  if (home < 0.0) { return false; }
+  for (var e = 0u; e < P.elements; e++) { if (W.el[e].pot == home && W.el[e].glow > 0.0) { return true; } }
+  return false;
+}
+@compute @workgroup_size(${WG})
+fn calmCells(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x;
+  if (k >= P.cells) { return; }
+  var score = 0.0;
+  let a = U[CELLSTART(k)];
+  let b = U[CELLSTART(k + 1u)];
+  if (P.calm == 1u && GF[GF_STATIC(k)] != 1.0 && b > a && !byFloor(k)) {
+    let q = cellAt(k);
+    var th = 0.0;
+    for (var o = 0u; o < 27u; o++) {
+      let n = q + vec3i(i32(o % 3u), i32((o / 3u) % 3u), i32(o / 9u)) - vec3i(1);
+      var e = 1.0;
+      if (cellValid(n)) { let su = GF[GF_SUP(cellIndex(n))]; e = select(select(su, 1.0, su > 1.5), su - 3.0, su > 2.5); }
+      th += e;
+    }
+    th /= 27.0;
+    let vm = cellMove(k);
+    var spread = 0.0;
+    for (var c = 0u; c < 6u; c++) {
+      let n = q + axisOf(c / 2u) * select(-1, 1, (c & 1u) == 1u);
+      if (!cellValid(n)) { continue; }
+      let kn = cellIndex(n);
+      if (U[CELLSTART(kn + 1u)] > U[CELLSTART(kn)]) { spread = max(spread, length(cellMove(kn) - vm)); }
+    }
+    let x = P.origin.xyz + (vec3f(q) + 0.5) * P.origin.w;
+    var near = 1e9;
+    for (var t = 0u; t < P.touches; t++) {
+      let tc = W.t[t];
+      let rel = x - tc.o.xyz;
+      let along = dot(rel, tc.d.xyz);
+      if (along <= 0.0) { continue; }
+      near = min(near, length(rel - tc.d.xyz * along) / max(tc.reach, 1e-3));
+    }
+    let speed = length(vm);
+    let strict = speed < P.calmSpeed && spread < P.calmShear && th >= P.calmThick;
+    let loose = speed < 2.0 * P.calmSpeed && spread < 2.0 * P.calmShear && th >= 0.75 * P.calmThick;
+    score = select(select(select(0.0, 1.0, loose), 2.0, strict), -1.0, near <= 1.5);
+  }
+  GF[GF_CALM(k)] = score;
 }
 
 // Band by reach: the cells' support (GF_SUP) read trilinearly at Band cells from the particle itself,
@@ -1484,7 +1700,7 @@ const LABELS = {
   g2p: 'velocity and band list',
   nbrBuild: 'neighbour list', density: 'density', relax: 'relax', copyPos: 'copy',
   kick: 'kick', viscConduct: 'viscosity and heat', copyBoth: 'copy',
-  erode: 'depth', split: 'split', mergeCells: 'merge', kickVisc: 'kick and viscosity'
+  erode: 'depth', split: 'split', mergeCells: 'merge', kickVisc: 'kick and viscosity', calmCells: 'calm', cellMotion: 'calm', mergeCalm: 'merge'
 }
 
 // The 2D GPU lamp's defaults as pilot two carried them (radius 25, Pull 2700 over rest 400, Near
@@ -1517,7 +1733,7 @@ export const FIRE_DEFAULTS = {
 // s two sided, and fell to 11.8 one sided as the pool swelled.
 // Robert's first tune ("this is what's looking good so far, for FLIP N RELAX. Let's start here"): FLIP 0 (pure
 // PIC, a thick calm bulk), 8 sweeps, Packing 0.5; the pilot's were FLIP 0.5, 20 sweeps, Packing 0.1.
-export const HYBRID_DEFAULTS = { skin: 1.0, walkFuse: true, walkKV: false, bandIters: 2, restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'reach', potBulk: 1, merge: false, ratio: 8, mergeDepth: 1, mergeHeat: 0.05, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
+export const HYBRID_DEFAULTS = { tier: false, tierDepth: 3, calm: false, calmSpeed: 6, calmShear: 6, calmThick: 0.4, skin: 1.0, walkFuse: true, walkKV: false, bandIters: 2, restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'reach', potBulk: 1, merge: false, ratio: 8, mergeDepth: 1, mergeHeat: 0.05, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
 const MERGE_RATIOS = [2, 4, 8]
 const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
@@ -1589,7 +1805,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
 
   const module = device.createShaderModule({ code: SHADER, label: 'tank3d sim' })
   module.getCompilationInfo().then(info => { for (const m of info.messages) if (m.type === 'error') console.error(`sim ${m.lineNum}:${m.linePos} ${m.message}`) })
-  const entries = ['kickVisc', 'drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3', 'clearGrid', 'staticCells', 'p2g', 'gridCells', 'gridFaces', 'classify', 'divergence', 'solveRed', 'solveBlack', 'project', 'g2p', 'gridNodes', 'cellPrep', 'nbrBuild', 'resetFree', 'erode', 'split', 'mergeCells']
+  const entries = ['kickVisc', 'drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3', 'clearGrid', 'staticCells', 'p2g', 'gridCells', 'gridFaces', 'classify', 'divergence', 'solveRed', 'solveBlack', 'project', 'g2p', 'gridNodes', 'cellPrep', 'nbrBuild', 'resetFree', 'erode', 'split', 'mergeCells', 'calmCells', 'cellMotion', 'mergeCalm']
   const layout0 = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
@@ -1607,7 +1823,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const vec4Bytes = capacity * 16
   const WORLD_BYTES = MAX_ELEMENTS * 32 + MAX_TOUCHES * 64
   const buffers = {
-    params: device.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+    params: device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     world: device.createBuffer({ size: WORLD_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     V: storage(7 * vec4Bytes),
     F: storage(7 * capacity * 4),
@@ -1616,7 +1832,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     BOT: storage(MAX_POTS * POT_FLOATS * 4),
     G: device.createBuffer({ size: 19 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     GA: storage((8 * nodes + 2) * 4),
-    GF: storage((16 * nodes + capacity + 1) * 4),
+    GF: storage((20 * nodes + capacity + 1) * 4),
     NB: storage(nbCap * (MAXN + 1) * 4)
   }
   const order = ['params', 'world', 'V', 'F', 'U', 'A', 'BOT', 'G', 'GA', 'GF', 'NB']
@@ -1747,9 +1963,9 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   let staticDone = false
   let lastFast = false
   let merged = false // something may be merged: split it all back before anything else when Merge goes off
-  const mergeOn = h => h.on && h.fast && h.merge
+  const mergeOn = h => h.on && h.fast && (h.merge || h.calm) // Merge (the deep bulk) or Calm merge (the calm band too)
 
-  const pdata = new ArrayBuffer(304)
+  const pdata = new ArrayBuffer(320)
   const pu = new Uint32Array(pdata)
   const pf = new Float32Array(pdata)
   const wdata = new ArrayBuffer(WORLD_BYTES)
@@ -1783,6 +1999,8 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pu[64] = mergeOn(h) ? 1 : 0; pu[65] = MERGE_RATIOS.includes(+h.ratio) ? +h.ratio : 8; pf[66] = Math.max(0, Math.round(h.mergeDepth)); pf[69] = h.mergeHeat
     pu[68] = nbCap
     pf[71] = h.skin // the list's reach, radii (HYBRID_DEFAULTS skin)
+    pu[72] = mergeOn(h) && h.calm ? 1 : 0; pf[73] = h.calmSpeed * spacing; pf[74] = h.calmShear * spacing; pf[75] = h.calmThick
+    pu[76] = mergeOn(h) && h.merge ? 1 : 0; pu[77] = mergeOn(h) && h.merge && h.tier ? 1 : 0; pf[78] = h.tierDepth
     pu[70] = h.on && h.fast && h.walkFuse ? 1 : 0 // WALK_FUSE
     device.queue.writeBuffer(buffers.params, 0, pdata)
     wf.fill(0)
@@ -1793,6 +2011,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
       wu[b + 12] = t.mode
       wf[b + 13] = t.strength ?? 1
       wf[b + 14] = d.touchHeat
+      wf[b + 15] = t.reach || 0
     })
     device.queue.writeBuffer(buffers.world, 0, wdata)
   }
@@ -1853,8 +2072,9 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
       if (!mergeOn(hy)) return
       if (!merged) { run(p, 'resetFree', groups); merged = true } // the stack, empty (nothing merged yet)
       for (let k = 0; k < Math.round(hy.mergeDepth) + 2; k++) run(p, 'erode', nc)
+      if (hy.calm) { run(p, 'cellMotion', nc); run(p, 'calmCells', nc) }
       run(p, 'split', groups)
-      run(p, 'mergeCells', nc)
+      run(p, hy.calm || hy.tier ? 'mergeCalm' : 'mergeCells', nc)
     })
   }
 
