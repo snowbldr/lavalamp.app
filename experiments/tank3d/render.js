@@ -414,6 +414,8 @@ fn splatLoad(uv: vec2f) -> f32 {
   return vec4f(clamp(o, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 `
+// Show cells: the most lit cells drawn glowing (the uniform's room)
+const MAX_LIT = 64
 const marchWGSL = debug => /* wgsl */`
 struct U {
   cam: vec4f,     // position xyz, w: Round droplets (1 on)
@@ -428,6 +430,10 @@ struct U {
   pl: array<vec4f, 6>,
   ext: vec4f,     // x: Skip levels (1 the 4 voxel blocks alone, 2 and 8, 3 and 16)
   lamp: vec4f,    // the cylinder's lamp profile (geometry.js): floor y, ceiling y, end radius, taper height
+  hex: vec4f,     // the honeycombs (hex.js), for Peek's Show cells: centre spacing, the inside's apothem, depth, on
+  hexO: vec4f,    // the lattice's origin x and z, the lit cells' count
+  hexL: vec4f,    // the sim's floor and ceiling lines (geometry.js lines: floor y, its slope in z, ceiling y, its slope)
+  lit: array<vec4f, ${MAX_LIT}>, // the lit cells: centre x, z, glow, 1 the floor's (0 the ceiling's)
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var fieldT: texture_3d<f32>;
@@ -592,6 +598,65 @@ fn edgeAt(p: vec3f, k: i32) -> f32 {
     }
   }
   return exp(-a / width);
+}
+// Show cells (Peek): the honeycombs' walls where the ray crosses the floor's line and the cells' bottom
+// (the ceiling's line and the cells' top), drawn over everything, fainter behind lava, and a lit cell's
+// floor glowing (orange heating, blue chilling) by its glow; inside the side walls only.
+const SQ3 = 1.7320508;
+fn hexAt(x: f32, z: f32) -> vec2f {
+  let r = (z - u.hexO.y) / (u.hex.x * SQ3 * 0.5);
+  let q = (x - u.hexO.x) / u.hex.x - r * 0.5;
+  let s = -q - r;
+  var rq = round(q); var rr = round(r); let rs = round(s);
+  let dq = abs(rq - q); let dr = abs(rr - r); let ds = abs(rs - s);
+  if (dq > dr && dq > ds) { rq = -rr - rs; } else if (dr > ds) { rr = -rq - rs; }
+  return vec2f(u.hexO.x + u.hex.x * (rq + 0.5 * rr), u.hexO.y + u.hex.x * SQ3 * 0.5 * rr);
+}
+fn insideSides(p: vec3f) -> bool {
+  if (u.mode.x > 0.5) { return length(p.xz) <= lampR(p.y); }
+  for (var k = 0; k < 6; k++) {
+    if (k == 2 || k == 3) { continue; }
+    let n = u.pl[k].xyz;
+    if (dot(n, n) < 0.5) { continue; }
+    if (dot(n, p) > u.pl[k].w) { return false; }
+  }
+  return true;
+}
+fn cellsOver(o: vec3f, d: vec3f, col0: vec3f, hitT: f32) -> vec3f {
+  var col = col0;
+  for (var k = 0; k < 4; k++) {
+    let floorRow = k < 2;
+    let y0 = select(u.hexL.z, u.hexL.x, floorRow);
+    let sl = select(u.hexL.w, u.hexL.y, floorRow);
+    let off = select(0.0, select(u.hex.z, -u.hex.z, floorRow), (k & 1) == 1);
+    // the plane y = y0 + off + sl z along the ray
+    let den = d.y - sl * d.z;
+    if (abs(den) < 1e-6) { continue; }
+    let t = (y0 + off + sl * o.z - o.y) / den;
+    if (t <= 0.0) { continue; }
+    let p = o + d * t;
+    if (!insideSides(p)) { continue; }
+    let c = hexAt(p.x, p.z);
+    let e = p.xz - c;
+    let r = max(abs(e.x), max(abs(0.5 * e.x + SQ3 * 0.5 * e.y), abs(-0.5 * e.x + SQ3 * 0.5 * e.y)));
+    let px = max(pixelAt(t) * u.field.w, 1e-3);
+    let wall = clamp((r - u.hex.y) / px + 0.5, 0.0, 1.0);
+    let behind = t > hitT;
+    let bottom = (k & 1) == 1;
+    let a = select(0.55, 0.3, bottom) * select(1.0, 0.45, behind);
+    var glow = 0.0;
+    for (var j = 0; j < i32(u.hexO.z); j++) {
+      let l = u.lit[j];
+      if ((l.w > 0.5) == floorRow && abs(l.x - c.x) < 0.1 * u.hex.x && abs(l.y - c.y) < 0.1 * u.hex.x) { glow = max(glow, l.z); }
+    }
+    let gc = select(vec3f(0.3, 0.7, 1.0), vec3f(1.0, 0.45, 0.08), floorRow);
+    if (glow > 0.0) {
+      col = mix(col, gc, (1.0 - wall) * select(0.25, 0.6, bottom) * glow * select(1.0, 0.6, behind));
+      col = mix(col, gc, wall * glow * 0.8);
+    }
+    col = mix(col, contrast(), wall * a * (1.0 - glow));
+  }
+  return col;
 }
 fn contrast() -> vec3f {
   let lum = dot(u.bg.rgb, vec3f(0.2126, 0.7152, 0.0722));
@@ -987,6 +1052,7 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
     }
   }
   if (peek && s.ok && s.t0 > 0.0) { col = mix(col, contrast(), 0.6 * edgeAt(o + d * s.t0, s.k0) * u.bg.w); }
+  if (peek && u.hex.w > 0.5) { col = cellsOver(o, d, col, select(1e9, h.t, h.ok)); }
   return vec4f(col, edge);
 }
 // Supersampled edges: the pixels Anti-alias found on an edge marched again at eight places in the pixel
@@ -1119,7 +1185,7 @@ export function createRenderer (device, format) {
   const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const blurBufs = [0, 1, 2].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
-  const viewBuf = device.createBuffer({ size: 20 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  const viewBuf = device.createBuffer({ size: (23 + MAX_LIT) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   let state = null
   // Debug view: its pipelines, made the first time a view is chosen (render.js DEBUG_WGSL); the
   // per field buffers in state.debug, made with them
@@ -1297,7 +1363,7 @@ export function createRenderer (device, format) {
     const scaled = size && (size.scale < 1 || fxaa)
     const tw = scaled ? Math.max(1, Math.round(size.w * size.scale)) : (size ? size.w : 1)
     const th = scaled ? Math.max(1, Math.round(size.h * size.scale)) : (size ? size.h : 1)
-    const uf = new Float32Array(20 * 4)
+    const uf = new Float32Array((23 + MAX_LIT) * 4)
     uf.set([...c.pos, o.roundDrops ?? 1, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, c.shift || 0,
       ...s.origin, s.vox, s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
@@ -1308,6 +1374,12 @@ export function createRenderer (device, format) {
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
     uf.set([o.skipLevels ?? 3, 0, 0, 0], 72)
     uf.set(geo.lamp || [0, geo.kind === 'cylinder' ? geo.height : 0, 0, 0], 76)
+    const hx = o.honey
+    if (hx) {
+      const lit = (hx.lit || []).slice(0, MAX_LIT)
+      uf.set([hx.f, hx.a, hx.depth, 1, hx.x0, hx.z0, lit.length, 0, ...hx.lines], 80)
+      lit.forEach((l, k) => uf.set([l.x, l.z, l.glow, l.row], 92 + 4 * k))
+    }
     device.queue.writeBuffer(viewBuf, 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
     let target = view
