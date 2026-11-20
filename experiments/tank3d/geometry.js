@@ -35,6 +35,15 @@
 // between the view's bottom plane and the floor is lava, out of sight at the front, and more of the
 // pool shows at the back.
 //
+// Eye height (Robert: "on the fit to view, we could put the view ont eh floor then just project the
+// sides and top instead of the extra lava underneath?"): the camera L in front of the glass at eye
+// height e of the screen (0.5 centred, as before; 0 level with its bottom edge), still looking
+// straight in, the screen still exactly the view: an off axis view, the frustum sheared up by
+// shift = (1 - 2e) tan(FOV / 2) (the camera's shift: a ray is fwd + u tan aspect right + (shift +
+// v tan) up). Its bottom plane falls e Hs / L a unit of depth, its top rises (1 - e) Hs / L, so at
+// e = 0 the bottom plane is level: in Fit the floor is the view's own bottom (Under's spacings
+// lower), and there is no wedge of lava under the view; the top plane, the ceiling, is twice as steep.
+//
 // The cylinder (Robert: "a cylinder instead of a box. Again big enough so the top and the bottom fill
 // the whole screen at the back and wide enough that it fills the whole screen and being viewed from
 // the outside, then we rotate the lavalamp while it's playing"): upright, its axis the y axis at
@@ -59,7 +68,7 @@ const plane = (n0, d0) => {
 }
 const NONE = { n: [0, 0, 0], d: 1e9, t1: [1, 0, 0], t2: [0, 1, 0] }
 
-// o: { container 'tank' | 'cylinder', grain, depth (of Hs), fov (degrees, vertical), fit }
+// o: { container 'tank' | 'cylinder', grain, depth (of Hs), fov (degrees, vertical), fit, under, eye (of Hs, the tank only) }
 export function buildGeometry (o, aspect) {
   const tv = Math.tan(o.fov * Math.PI / 360)
   if (o.container === 'cylinder') {
@@ -89,17 +98,19 @@ export function buildGeometry (o, aspect) {
   const D = o.depth * Hs
   const k = (L + D) / L
   const hx = Ws / 2 * k
+  const eye = Math.max(0, Math.min(1, o.eye ?? 0.5))
+  const down = eye * Hs / L // the view's bottom plane's fall, and its top's rise, a unit of depth
+  const up = (1 - eye) * Hs / L
   let planes, lines
   let hidden = 0
   if (o.fit) {
     const sx = Ws / (2 * L)
-    const sy = Hs / (2 * L)
-    hidden = (o.under ?? 0) * SPACING + sy * D // level, at the back panel's bottom edge and under spacings lower
-    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, 0], hidden), plane([0, 1, -sy], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
-    lines = [-hidden, 0, Hs, sy]
+    hidden = (o.under ?? 0) * SPACING + down * D // level, at the back panel's bottom edge and under spacings lower
+    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, 0], hidden), plane([0, 1, -up], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
+    lines = [-hidden, 0, Hs, up]
   } else {
-    const fy = Hs / 2 - Hs / 2 * k
-    const cy = Hs / 2 + Hs / 2 * k
+    const fy = -down * D
+    const cy = Hs + up * D
     planes = [plane([-1, 0, 0], hx), plane([1, 0, 0], hx), plane([0, -1, 0], -fy), plane([0, 1, 0], cy), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
     lines = [fy, 0, cy, 0]
   }
@@ -115,17 +126,17 @@ export function buildGeometry (o, aspect) {
     depthSpan: D,
     // the pots' mouths sit within the floor at every depth: the back's width, or in Fit the front's
     potGeo: { kind: 'tank', w2: 2 * hx, h2: ceilMax - floorMin, halfX: o.fit ? Ws / 2 : hx, depth: D, spacing: SPACING },
-    camera () { return { pos: [0, Hs / 2, -L], fwd: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0], tanHalf: tv, aspect } },
-    describe: `tank ${(2 * hx).toFixed(0)} x ${(ceilMax - floorMin).toFixed(0)} x ${D.toFixed(0)} (screen ${Ws.toFixed(0)} x ${Hs.toFixed(0)}, ${k.toFixed(3)} times it at the back), camera ${L.toFixed(0)} in front${o.fit ? ', fit to view' : ''}`
+    camera () { return { pos: [0, eye * Hs, -L], fwd: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0], tanHalf: tv, aspect, shift: (1 - 2 * eye) * tv } },
+    describe: `tank ${(2 * hx).toFixed(0)} x ${(ceilMax - floorMin).toFixed(0)} x ${D.toFixed(0)} (screen ${Ws.toFixed(0)} x ${Hs.toFixed(0)}, ${k.toFixed(3)} times it at the back), camera ${L.toFixed(0)} in front at ${eye.toFixed(2)} of the height${o.fit ? ', fit to view' : ''}`
   }
 }
 
-// Inside the camera's view? (the particle's centre)
+// Inside the camera's view? (the particle's centre; c.shift the off axis view's, see Eye height)
 export function inView (c, p) {
   const r = [p[0] - c.pos[0], p[1] - c.pos[1], p[2] - c.pos[2]]
   const z = r[0] * c.fwd[0] + r[1] * c.fwd[1] + r[2] * c.fwd[2]
   if (z <= 0) return false
   const x = r[0] * c.right[0] + r[1] * c.right[1] + r[2] * c.right[2]
   const y = r[0] * c.up[0] + r[1] * c.up[1] + r[2] * c.up[2]
-  return Math.abs(x) <= z * c.tanHalf * c.aspect && Math.abs(y) <= z * c.tanHalf
+  return Math.abs(x) <= z * c.tanHalf * c.aspect && Math.abs(y - z * (c.shift || 0)) <= z * c.tanHalf
 }

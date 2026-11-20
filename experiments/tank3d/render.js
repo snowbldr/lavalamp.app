@@ -629,7 +629,7 @@ fn mixLin(a: vec3f, b: vec3f, k: f32) -> vec3f { return pow(max(mix(toLin(a), to
 // One ray: its colour, and in w whether Anti-alias found it near an edge (for the supersampled mode).
 fn trace(uv: vec2f, aa: bool) -> vec4f {
   let o = u.cam.xyz;
-  let d = normalize(u.fwd.xyz + uv.x * u.fwd.w * u.right.w * u.right.xyz + uv.y * u.fwd.w * u.up.xyz);
+  let d = normalize(u.fwd.xyz + uv.x * u.fwd.w * u.right.w * u.right.xyz + (u.up.w + uv.y * u.fwd.w) * u.up.xyz); // up.w: the off axis view's shift (geometry.js Eye height)
   let bg = u.bg.rgb;
   var col = bg;
   let s = container(o, d);
@@ -916,7 +916,7 @@ export function createRenderer (device, format) {
     const tw = scaled ? Math.max(1, Math.round(size.w * size.scale)) : (size ? size.w : 1)
     const th = scaled ? Math.max(1, Math.round(size.h * size.scale)) : (size ? size.h : 1)
     const uf = new Float32Array(18 * 4)
-    uf.set([...c.pos, o.roundDrops ?? 1, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, 0,
+    uf.set([...c.pos, o.roundDrops ?? 1, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, c.shift || 0,
       ...s.origin, s.vox, s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
       o.spec, o.rim, o.diffuse, o.edge,

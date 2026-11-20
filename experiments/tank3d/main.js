@@ -27,6 +27,7 @@ const defaults = {
   // rectangular tank the floor is 0.08 of the height under the screen's edge at the glass, and the pool
   // showed as a sliver along the bottom
   pool: 0.2,
+  eye: 0.5, // Eye height (geometry.js): the camera's height, of the screen's; 0.5 centred, 0 level with its bottom edge (no lava hidden under the view in Fit)
   under: 2, // Fit: the floor this many spacings under the screen's bottom edge, the pool that much deeper (geometry.js); 0: the pots' rims showed as notches along the bottom
   round: false, // the pots revolved (round) instead of extruded
   // The pots and bottles: noise (pots.js layoutNoise; Robert: "the grid is too regular. we should make
@@ -229,7 +230,7 @@ export async function start () {
     const rect = canvas.getBoundingClientRect()
     const u = ((x - rect.left) / rect.width) * 2 - 1
     const v = 1 - ((y - rect.top) / rect.height) * 2
-    return { o: c.pos, d: norm([0, 1, 2].map(i => c.fwd[i] + u * c.tanHalf * c.aspect * c.right[i] + v * c.tanHalf * c.up[i])) }
+    return { o: c.pos, d: norm([0, 1, 2].map(i => c.fwd[i] + u * c.tanHalf * c.aspect * c.right[i] + ((c.shift || 0) + v * c.tanHalf) * c.up[i])) }
   }
 
   // ---- pointer. Front: drag pushes the lava along the ray under the pointer (pilot two's cut) and
@@ -337,6 +338,7 @@ export async function start () {
   select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() })
   slider('Depth z', 'depth', 0.03, 1, 0.01, rebuild, 'The tank\'s depth (z) as a share of the screen\'s height')
   slider('FOV', 'fov', 20, 60, 1, rebuild, 'Vertical field of view, degrees; the z = 0 glass always fills the screen')
+  slider('Eye height', 'eye', 0, 1, 0.05, rebuild, 'The camera\'s height, of the screen\'s (the tank): 0.5 centred; lower, the view\'s bottom flattens (0: level, so in Fit no lava hides under the view) and the top steepens; the screen still fills the view')
   slider('Grain', 'grain', 40, 160, 1, () => { byHand('grain'); rebuild() }, 'Particle spacings across the screen\'s height')
   slider('Pool', 'pool', 0.02, 0.5, 0.01, rebuild, 'Lava on the floor at the start, of the height')
   slider('Spin rpm', 'spin', 0, 6, 0.05, null, 'The cylinder\'s turn (the camera goes round, the lava does not)')
@@ -734,7 +736,8 @@ export async function start () {
       const r = q.map((v, k) => v - c.pos[k])
       const z = r[0] * c.fwd[0] + r[1] * c.fwd[1] + r[2] * c.fwd[2]
       const y = r[0] * c.up[0] + r[1] * c.up[1] + r[2] * c.up[2]
-      if (y < -z * c.tanHalf) below++; else if (y > z * c.tanHalf) above++; else side++
+      const ys = y - z * (c.shift || 0)
+      if (ys < -z * c.tanHalf) below++; else if (ys > z * c.tanHalf) above++; else side++
     }
     return { time: +s.time.toFixed(1), n: s.n, pots, free, out, below, above, side, outShare: free ? out / free : 0 }
   }
