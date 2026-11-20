@@ -17,15 +17,17 @@
       #panel .modes { display: flex; flex-wrap: wrap; gap: 4px; }
       #panel .modes button { flex: 1 1 28%; }
       #readout { position: fixed; left: 12px; bottom: 12px; white-space: pre; font: 11px ui-monospace, monospace; color: rgba(236, 236, 236, 0.75); background: rgba(0, 0, 0, 0.35); padding: 6px 8px; border-radius: 6px; pointer-events: none; max-width: calc(100vw - 24px); overflow: hidden; }
+      #profile { position: fixed; left: 12px; top: 34px; white-space: pre; font: 11px ui-monospace, monospace; color: rgba(236, 236, 236, 0.8); background: rgba(0, 0, 0, 0.45); padding: 6px 8px; border-radius: 6px; max-height: calc(100vh - 190px); overflow: auto; max-width: calc(100vw - 290px); }
       #help { position: fixed; left: 12px; top: 12px; color: rgba(236, 236, 236, 0.55); pointer-events: none; max-width: calc(100vw - 290px); }
       body.light #help { color: rgba(0, 0, 0, 0.55); }
       #panel .head { margin-top: 4px; color: rgba(236, 236, 236, 0.5); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
       #panel .count { color: rgba(236, 236, 236, 0.7); font-variant-numeric: tabular-nums; line-height: 1.35; }
-      body.clean #panel, body.clean #readout, body.clean #help { display: none; }
+      body.clean #panel, body.clean #readout, body.clean #help, body.clean #profile { display: none !important; }
       #status { position: fixed; left: 50%; top: 40%; transform: translate(-50%); font-size: 15px; }
       @media (max-width: 560px) {
         #panel { top: auto; bottom: 12px; right: 12px; left: 12px; width: auto; max-height: 45vh; }
         #readout { display: none; }
+        #profile { top: 34px; max-width: calc(100vw - 24px); max-height: 40vh; }
         #help { max-width: calc(100vw - 24px); }
       }
     </style>
@@ -35,6 +37,7 @@
 <div id="help"></div>
 <div id="panel"></div>
 <div id="readout"></div>
+<div id="profile" style="display: none"></div>
 <div id="status">starting WebGPU</div>
 <script type="module">
   import { start } from './tank3d/main.js'

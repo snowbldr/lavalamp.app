@@ -79,6 +79,7 @@
 
 import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot, potExtent } from './pots.js'
 import { SPACING } from './geometry.js'
+import { computePhase } from './profile.js'
 
 const WG = 64
 const MAX_ELEMENTS = 160 // lit at once: the floor's heaters and the ceiling's chillers (only the lit ones are sent)
@@ -1380,8 +1381,18 @@ fn g2pOne(i: u32) -> bool {
 }
 `
 
-export const PHASES = ['drift', 'grid', 'p2g', 'pressure', 'g2p', 'relax', 'kick', 'viscosity', 'merge']
-export const HYBRID_PHASES = ['p2g', 'pressure', 'g2p', 'merge'] // empty in Relax: an empty pass's timestamps are not written, so they read the last ones
+// The profiler's names for the dispatches (profile.js; a phase's own name is step's)
+const LABELS = {
+  drift: 'heat and move',
+  clearCells: 'count', countCells: 'count', scanBlocks: 'scan', scanSums: 'scan', scanAdd: 'scan', scatter: 'scatter',
+  gather1: 'reorder', put1: 'reorder', gather2: 'reorder', put2: 'reorder', gather3: 'reorder', put3: 'reorder', resetFree: 'free slots',
+  staticCells: 'solid cells', clearGrid: 'clear', p2g: 'splat', gridNodes: 'cells and faces', gridCells: 'cells', gridFaces: 'faces', classify: 'band cells',
+  cellPrep: 'band and divergence', divergence: 'divergence', solveRed: 'sweeps', solveBlack: 'sweeps', project: 'project',
+  g2p: 'velocity and band list',
+  nbrBuild: 'neighbour list', density: 'density', relax: 'relax', copyPos: 'copy',
+  kick: 'kick', viscConduct: 'viscosity and heat', copyBoth: 'copy',
+  erode: 'depth', split: 'split', mergeCells: 'merge'
+}
 
 // The 2D GPU lamp's defaults as pilot two carried them (radius 25, Pull 2700 over rest 400, Near
 // 1.44 Pull for the 3D kernel sums, Inertia 0.87, Kick 6, Cap 3.4, Viscosity 32, Reach 0.5, Share
@@ -1691,7 +1702,8 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     device.queue.writeBuffer(buffers.world, 0, wdata)
   }
 
-  function step (encoder, dt, o, touches, passes = () => ({})) {
+  // prof: profile.js's profiler while it times this frame (each phase a pass, or a pass a dispatch), else null
+  function step (encoder, dt, o, touches, prof = null) {
     tickElements(dt, { ...FIRE_DEFAULTS, mode: layout.grid ? 'groups' : 'clocks', ...(o.fire || {}) })
     lit = []
     for (const el of elements) if (el.heat > 0 && el.glow > 0 && lit.length < MAX_ELEMENTS) lit.push(el)
@@ -1701,21 +1713,21 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     time += dt
     const groups = Math.ceil(n / WG)
     const cg = Math.ceil(cells / 1024)
-    const phase = (name, fn) => { const pass = encoder.beginComputePass(passes(name)); pass.setBindGroup(0, bindGroup); fn(pass); pass.end() }
-    const run = (pass, name, count) => { pass.setPipeline(pipes[name]); pass.dispatchWorkgroups(count) }
+    const phase = (name, fn) => { const ph = computePhase(encoder, prof, 'sim/' + name); fn(ph); ph.end() }
+    const run = (ph, name, count) => ph.run(pipes[name], bindGroup, LABELS[name] || name, count)
     const hy0 = { ...HYBRID_DEFAULTS, ...(o.hybrid || {}) }
     if (merged && !mergeOn(hy0)) { phase('merge', p => run(p, 'split', groups)); merged = false } // Merge 0 in the params: split every one
     phase('drift', p => run(p, 'drift', groups))
-    phase('grid', p => { run(p, 'clearCells', cg); run(p, 'countCells', groups); run(p, 'scanBlocks', cg); run(p, 'scanSums', 1); run(p, 'scanAdd', cg); run(p, 'scatter', groups); if (frame % 30 === 1) { for (const g of ['gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3']) run(p, g, groups); if (merged) run(p, 'resetFree', groups) } })
+    phase('sort', p => { run(p, 'clearCells', cg); run(p, 'countCells', groups); run(p, 'scanBlocks', cg); run(p, 'scanSums', 1); run(p, 'scanAdd', cg); run(p, 'scatter', groups); if (frame % 30 === 1) { for (const g of ['gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3']) run(p, g, groups); if (merged) run(p, 'resetFree', groups) } })
     const hy = { ...HYBRID_DEFAULTS, ...(o.hybrid || {}) }
-    // FLIP N RELAX's three phases (in Relax empty, their timestamps not written)
+    // FLIP N RELAX's three phases (in Relax empty: no pass at all)
     const nc = Math.ceil(cells / WG)
     const nn = Math.ceil(nodes / WG)
     // The fast grid (2 passes to the grid, 1 + 2 a sweep + 1 to solve, the band's neighbours listed)
     // or the pilot's (5, 2 + 2 a sweep, the band walking the cells). The fast grid's pass clears the
     // splat's atomics as it reads them, so a change to it clears them once.
     const tiled = hy.fast
-    phase('p2g', p => {
+    phase('grid splat', p => {
       if (!hy.on) return
       if (!staticDone) { run(p, 'staticCells', nc); staticDone = true }
       if (!tiled || !lastFast) run(p, 'clearGrid', Math.ceil((8 * nodes + 2) / (4 * WG)))
@@ -1732,7 +1744,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
       for (let k = 0; k < hy.iters; k++) { run(p, 'solveRed', nc); run(p, 'solveBlack', nc) }
       run(p, 'project', nn)
     })
-    phase('g2p', p => { if (hy.on) run(p, 'g2p', groups) })
+    phase('read back', p => { if (hy.on) run(p, 'g2p', groups) })
     phase('relax', p => { if (hy.on && tiled) run(p, 'nbrBuild', groups); for (let k = 0; k < 2; k++) { run(p, 'density', groups); run(p, 'relax', groups); run(p, 'copyPos', groups) } })
     phase('kick', p => run(p, 'kick', groups))
     phase('viscosity', p => { run(p, 'viscConduct', groups); run(p, 'copyBoth', groups) })
@@ -1813,19 +1825,6 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     massOffset: 6 * capacity * 4, // each particle's lava (Merge), for render.js to draw a merged one as its mass
     readMass: () => readBuffer('F', 6 * capacity * 4, n * 4, Float32Array),
     step, read, readHybrid, readBuffer, nbCap, maxNeighbours: MAXN, buffers, nodes, dims: [cols, rows, layers], cell,
-    // For measuring one pipeline alone: count dispatches of name over groups workgroups in one
-    // submission, the wall time a dispatch (it changes the lava: reload after).
-    async timeDispatch (name, groups, count = 10) {
-      const encoder = device.createCommandEncoder()
-      const pass = encoder.beginComputePass(); pass.setBindGroup(0, bindGroup); pass.setPipeline(pipes[name])
-      for (let k = 0; k < count; k++) pass.dispatchWorkgroups(groups)
-      pass.end()
-      await device.queue.onSubmittedWorkDone()
-      const t0 = performance.now()
-      device.queue.submit([encoder.finish()])
-      await device.queue.onSubmittedWorkDone()
-      return (performance.now() - t0) / count
-    },
     get time () { return time },
     destroy () { for (const b of Object.values(buffers)) b.destroy() }
   }

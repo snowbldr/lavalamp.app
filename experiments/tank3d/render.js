@@ -31,6 +31,8 @@
 // cost 4 to 5 ms at Smooth 3, at half 0.6 to 0.9 (1.1 to 1.4 at Smooth 3, Blend 4), and a field blurred
 // that wide has nothing finer than half resolution to lose. MAX_BLUR bounds the loop, in half resolution voxels.
 
+import { computePhase } from './profile.js'
+
 const SPLAT_WGSL = /* wgsl */`
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
@@ -790,7 +792,6 @@ fn fxaa(uv: vec2f) -> vec3f {
   return vec4f(tap(uv), 1.0);
 }
 `
-export const RENDER_PHASES = ['splat', 'field', 'march', 'upscale']
 
 export function createRenderer (device, format) {
   const mod = (code, label) => { const m = device.createShaderModule({ code, label }); m.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render ${label} ${x.lineNum}:${x.linePos} ${x.message}`) }); return m }
@@ -878,35 +879,31 @@ export function createRenderer (device, format) {
       ...c('heatCold'), ...c('heatCool'), ...c('heatWarm'), ...c('heatHot'), ...c('heatPeak')])
     device.queue.writeBuffer(rpBuf, 0, rp)
   }
-  function buildField (encoder, o, passes = () => ({})) {
+  // prof: profile.js's profiler while it times this frame, else null
+  function buildField (encoder, o, prof = null) {
     const s = state
     setLook(o)
     encoder.clearBuffer(s.racc)
-    let pass = encoder.beginComputePass(passes('splat'))
-    pass.setPipeline(splatPipe); pass.setBindGroup(0, s.splatBG)
-    pass.dispatchWorkgroups(Math.ceil(s.sim.n / WG))
-    pass.end()
-    pass = encoder.beginComputePass(passes('field'))
-    pass.setPipeline(resolvePipe); pass.setBindGroup(0, s.resolveBG)
-    pass.dispatchWorkgroups(Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
-    pass.setPipeline(coarsePipe); pass.setBindGroup(0, s.coarseBG)
-    pass.dispatchWorkgroups(Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
-    pass.setPipeline(gatePipe); pass.setBindGroup(0, s.gateBG)
-    pass.dispatchWorkgroups(Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    const splat = computePhase(encoder, prof, 'draw/splat')
+    splat.run(splatPipe, s.splatBG, 'splat', Math.ceil(s.sim.n / WG))
+    splat.end()
+    const field = computePhase(encoder, prof, 'draw/field')
+    field.run(resolvePipe, s.resolveBG, 'resolve', Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
+    field.run(coarsePipe, s.coarseBG, 'coarse max', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    field.run(gatePipe, s.gateBG, 'gate', Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
     if (s.blur[1] > 0) {
       const [hx, hy, hz] = s.hd.map(d => Math.ceil(d / 4))
-      pass.setPipeline(halfPipe); pass.setBindGroup(0, s.halfBG)
-      pass.dispatchWorkgroups(hx, hy, hz)
-      pass.setPipeline(blurPipe)
-      for (const bg of s.blurBG) { pass.setBindGroup(0, bg); pass.dispatchWorkgroups(hx, hy, hz) }
+      field.run(halfPipe, s.halfBG, 'halve', hx, hy, hz)
+      for (const bg of s.blurBG) field.run(blurPipe, bg, 'blur', hx, hy, hz)
     }
-    pass.end()
+    field.end()
   }
   // c: { pos, fwd, right, up, tanHalf, aspect }; o: iso, bg {r, g, b}, wall, spec, rim, diffuse,
   // edge, peek, depthShade, upscale (0 bilinear, 1 cubic, 2 smooth edges), aa (Anti-alias) and aaWidth, roundDrops (Round
   // droplets, 1 on); geo: geometry.js; size: the view's
   // { w, h } and the march's scale of it (Resolution)
-  function drawView (encoder, view, c, o, geo, passes = () => ({}), size = null) {
+  function drawView (encoder, view, c, o, geo, prof = null, size = null) {
+    const passes = name => prof ? prof.stamp('draw/' + name) : {}
     const s = state
     // Anti-alias: 1 edges and 2 supersampled edges in the march; 3 FXAA on the march's image, at
     // Resolution 1 too (drawn through the upscale's pass at scale 1)

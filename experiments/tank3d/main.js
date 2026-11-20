@@ -9,13 +9,13 @@
 // starts at a quarter of the screen's height (a blob a tenth of the height across has room for two
 // or three side by side in depth, a ring splash needs about that), with a knob from a sliver to the
 // full height.
-import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS, FIRE_DEFAULTS, HYBRID_DEFAULTS, HYBRID_PHASES } from './sim.js'
-import { createRenderer, RENDER_PHASES } from './render.js'
+import { createSim, SIM_DEFAULTS, FIRE_DEFAULTS, HYBRID_DEFAULTS } from './sim.js'
+import { createRenderer } from './render.js'
+import { createProfiler, AUTO_EVERY } from './profile.js'
 import { themes, readThemeLink } from './themes.js'
 import { buildGeometry, inView, SPACING } from './geometry.js'
 import { layoutPots, layoutGrid, layoutNoise, NOISE_DRAWS } from './pots.js'
 
-const PHASES = [...SIM_PHASES, ...RENDER_PHASES]
 const FRAME = 1 / 60
 
 const defaults = {
@@ -128,6 +128,10 @@ const defaults = {
   mergeRatio: HYBRID_DEFAULTS.ratio,
   mergeDepth: HYBRID_DEFAULTS.mergeDepth,
   mergeHeat: HYBRID_DEFAULTS.mergeHeat, // the most a merging particle's temperature may differ from its group's first, of gravity
+  // Profile (profile.js): GPU time for every pass by name, and the CPU's encode and submit; by
+  // dispatch (each dispatch of a lumped pass its own pass) or by pass (today's passes, lumped)
+  profile: false,
+  profileBy: 'dispatch',
   paused: false
 }
 
@@ -191,20 +195,8 @@ export async function start () {
     showScene()
   }
 
-  // ---- timing
-  const timing = { pass: Object.fromEntries(PHASES.map(p => [p, 0])), cpuFrame: 16, stepsPerFrame: 0 }
-  let querySet, resolveBuf, readBuf, readBusy = false
-  if (canTime) {
-    querySet = device.createQuerySet({ type: 'timestamp', count: PHASES.length * 2 })
-    resolveBuf = device.createBuffer({ size: PHASES.length * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
-    readBuf = device.createBuffer({ size: PHASES.length * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
-  }
-  const timed = name => {
-    if (!canTime) return {}
-    const k = PHASES.indexOf(name)
-    return { timestampWrites: { querySet, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } }
-  }
-  const untimed = () => ({})
+  // ---- timing (profile.js)
+  const prof = createProfiler(device, canTime)
 
   // ---- cameras. Front: fixed before the glass (the tank) or turning about the axis (the cylinder).
   // Peek: an orbit about the container's middle, outside it.
@@ -395,8 +387,11 @@ export async function start () {
   slider('Target', 'target', 15, 120, 1, null, 'Auto quality\'s frame rate, frames a second')
   const autoRow = document.createElement('div')
   autoRow.className = 'modes'
-  autoRow.append(toggle('Auto quality', 'auto', () => autoOn(), 'Hold Target fps: Resolution down first, then Detail, then Grain (a Grain change starts the lava again, so it is rare); up again when there is room. Moving Resolution, Detail or Grain by hand turns it off'))
+  autoRow.append(toggle('Auto quality', 'auto', () => autoOn(), 'Hold Target fps: Resolution down first, then Detail, then Grain (a Grain change starts the lava again, so it is rare); up again when there is room. Moving Resolution, Detail or Grain by hand turns it off'),
+    toggle('Profile', 'profile', () => { showMode(); showProfile() }, 'GPU time for every pass by name (WebGPU timestamps), the sim per step and the draw per frame, and the CPU side\'s encode and submit, mean, median and least over 120 frames (?profile=1; also window.tank3d.profile()). Off, nothing is timed but one frame in four, by pass, for Auto quality'))
   panel.append(autoRow)
+  select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
+  controls.profileBy.row.title = 'Profile by dispatch: each dispatch of a lumped pass (the relax pass holds the neighbour list, two densities, two relaxes, two copies) begun as its own pass, so each has a time; by pass: the passes as they are, lumped (?profileBy=pass)'
   const autoLine = document.createElement('div')
   autoLine.className = 'count'
   panel.append(autoLine)
@@ -436,6 +431,7 @@ export async function start () {
     controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
     for (const k of ['groups', 'drops', 'spread', 'cap', 'chill']) controls[k].row.style.display = opts.firing === 'groups' ? '' : 'none'
     controls.pulses.row.style.display = opts.firing === 'clocks' ? '' : 'none'
+    controls.profileBy.row.style.display = opts.profile ? '' : 'none'
     help.textContent = (opts.peek ? 'Peek: drag orbits, wheel zooms, shift drag cuts, right drag heats' : 'Drag: push the lava, right drag: heat') + ', H hides the panel'
   }
   function showScene () {
@@ -491,49 +487,33 @@ export async function start () {
   function tick (now, draw = true) {
     if (!running) return
     if (inFlight >= 2) { setTimeout(() => nextFrame(), 4); return }
+    const t0 = performance.now()
     const dtMs = Math.min(100, now - last)
     last = now
-    timing.cpuFrame = timing.cpuFrame * 0.9 + dtMs * 0.1
+    prof.cpu('interval', dtMs)
     if (geo.kind === 'cylinder' && !opts.paused) spinAngle += 2 * Math.PI * opts.spin / 60 * dtMs / 1000
     const c = camera()
-    const encoder = device.createCommandEncoder()
     if (!opts.paused) due += opts.pace * dtMs / 1000 * 60
     const steps = Math.min(3, Math.floor(due))
     if (steps === 3) due = Math.min(due, 3)
     due -= steps
-    const list = touches(c)
-    for (let k = 0; k < steps; k++) sim.step(encoder, FRAME, simOpts(), list, k === steps - 1 ? timed : untimed)
-    timing.stepsPerFrame = timing.stepsPerFrame * 0.95 + steps * 0.05
-    if (draw) {
-      renderer.buildField(encoder, fieldLook(Math.min(1, due)), timed)
-      // the handicap (for measuring): the draw done again, untimed, before the timed one
-      for (let k = 1; k < opts.handicap; k++) { renderer.buildField(encoder, fieldLook(Math.min(1, due))); renderer.drawView(encoder, ctx.getCurrentTexture().createView(), c, viewOpts(), geo, untimed, screenSize()) }
-      renderer.drawView(encoder, ctx.getCurrentTexture().createView(), c, viewOpts(), geo, timed, screenSize())
-    }
-    const read = canTime && !readBusy
-    if (read) {
-      encoder.resolveQuerySet(querySet, 0, PHASES.length * 2, resolveBuf, 0)
-      encoder.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, PHASES.length * 16)
-    }
-    device.queue.submit([encoder.finish()])
+    // a new Profile or Profile by starts the rows over (Auto's samples, by pass, are not the profile's)
+    const mode = opts.profile ? opts.profileBy : 'off'
+    if (mode !== profMode) { prof.clear(); profMode = mode }
+    prof.note('steps', steps)
+    // timed: every frame with Profile on; with it off, one in AUTO_EVERY by pass for Auto quality, else none
+    const timedNow = opts.profile ? prof.begin(opts.profileBy) : opts.auto && frame % AUTO_EVERY === 0 && prof.begin('pass')
+    const encoder = device.createCommandEncoder()
+    encodeFrame(encoder, steps, c, draw ? ctx.getCurrentTexture().createView() : null, touches(c), timedNow ? prof : null)
+    const t1 = performance.now()
+    const commands = encoder.finish()
+    device.queue.submit([commands])
+    const t2 = performance.now()
+    if (opts.profile) { prof.cpu('encode', t1 - t0); prof.cpu('submit', t2 - t1) }
     inFlight++
     device.queue.onSubmittedWorkDone().then(() => { inFlight-- }, () => { inFlight-- })
-    if (read) {
-      readBusy = true
-      const simTimed = steps > 0
-      readBuf.mapAsync(GPUMapMode.READ).then(() => {
-        const q = new BigInt64Array(readBuf.getMappedRange())
-        PHASES.forEach((p, k) => {
-          if (!simTimed && SIM_PHASES.includes(p)) return
-          if (opts.sim !== 'flip' && HYBRID_PHASES.includes(p)) { timing.pass[p] = 0; return }
-          const ms = Number(q[2 * k + 1] - q[2 * k]) / 1e6
-          if (ms >= 0 && ms < 1000) timing.pass[p] = timing.pass[p] * 0.9 + ms * 0.1
-        })
-        if (opts.resolution >= 1 && opts.aa !== 3) timing.pass.upscale = 0
-        readBuf.unmap()
-        readBusy = false
-      }).catch(() => { readBusy = false })
-    }
+    prof.read(lastTimed)
+    lastTimed = null
     frame++
     if (draw) auto.frames++
     if (now - auto.since >= 1000) autoTick(now)
@@ -545,22 +525,72 @@ export async function start () {
     }
     nextFrame()
   }
+  // A frame's work: steps of the lava and, with a view to draw to, the field and the march; the
+  // profiler's timestamps when it times this frame (prof, else null), resolved at the end.
+  let lastTimed = null
+  let profMode = null
+  function encodeFrame (encoder, steps, c, view, list, p) {
+    if (p) p.steps(steps)
+    for (let k = 0; k < steps; k++) sim.step(encoder, FRAME, simOpts(), list, p)
+    if (view) {
+      renderer.buildField(encoder, fieldLook(Math.min(1, due)), p)
+      // the handicap (for measuring): the draw done again, untimed, before the timed one
+      for (let k = 1; k < opts.handicap; k++) { renderer.buildField(encoder, fieldLook(Math.min(1, due))); renderer.drawView(encoder, view, c, viewOpts(), geo, null, screenSize()) }
+      renderer.drawView(encoder, view, c, viewOpts(), geo, p, screenSize())
+    }
+    if (p) lastTimed = p.end(encoder)
+  }
   function showReadout () {
-    const simMs = SIM_PHASES.reduce((s, p) => s + timing.pass[p], 0)
-    const drawMs = RENDER_PHASES.reduce((s, p) => s + timing.pass[p], 0)
     const f = renderer.field
+    const interval = prof.mean('cpu/interval', 30) || 16
     const lines = [
       `${sim.n.toLocaleString()} particles, ${geo.describe}`,
-      `field ${f.rx}x${f.ry}x${f.rz}, ${canvas.width}x${canvas.height} px, frame ${timing.cpuFrame.toFixed(1)} ms (${(1000 / timing.cpuFrame).toFixed(0)} fps), ${timing.stepsPerFrame.toFixed(2)} steps a frame, lava time ${sim.time.toFixed(1)} s`
+      `field ${f.rx}x${f.ry}x${f.rz}, ${canvas.width}x${canvas.height} px, frame ${interval.toFixed(1)} ms (${(1000 / interval).toFixed(0)} fps), ${prof.mean('steps', 60).toFixed(2)} steps a frame, lava time ${sim.time.toFixed(1)} s`
     ]
-    if (canTime) {
-      lines.push(`GPU step ${simMs.toFixed(2)} ms: ` + SIM_PHASES.map(p => `${p} ${timing.pass[p].toFixed(2)}`).join(', '))
-      lines.push(`GPU draw ${drawMs.toFixed(2)} ms: ` + RENDER_PHASES.map(p => `${p} ${timing.pass[p].toFixed(2)}`).join(', '))
-    } else lines.push('no timestamp queries on this adapter')
+    if (!canTime) lines.push('no timestamp queries on this adapter: CPU timings only')
+    else if (prof.has('sim') || prof.has('draw')) lines.push(`GPU step ${prof.mean('sim', 30).toFixed(2)} ms, draw ${prof.mean('draw', 30).toFixed(2)} ms${opts.profile ? '' : ` (one frame in ${AUTO_EVERY} timed for Auto quality)`}${opts.profile ? '' : ', Profile for every pass'}`)
+    else lines.push('GPU timings: Profile off (Profile in Quality, or ?profile=1)')
     lines.push(autoText())
     const h = hiddenNow
     if (h) lines.push(`out of view: ${(100 * h.outShare).toFixed(1)}% of the free lava (${h.out.toLocaleString()} of ${h.free.toLocaleString()}: ${h.below} below, ${h.above} above, ${h.side} at the sides), ${h.pots.toLocaleString()} in the pots`)
     readout.textContent = lines.join('\n')
+    showProfile()
+  }
+  // The profiler's readout (Profile on): every row's mean, median and least over the window, the sim
+  // per step, the rest per frame.
+  const profileBox = document.querySelector('#profile')
+  const PROFILE_WINDOW = 120
+  profileBox.title = `GPU time from WebGPU timestamps, ms: mean, median and least over the last ${PROFILE_WINDOW} timed frames. Sim rows are per step (a frame's steps summed, divided by them), the draw's per frame. Timestamps are rounded (Chrome: 100 microseconds unless WebGPU developer features are on in chrome://flags; the first line shows the smallest step seen), so a pass shorter than a step reads 0 or one step: its mean over ${PROFILE_WINDOW} frames is right, its median and least are not. With the GPU shared with other programs every pass reads long (their work lands between its timestamps): trust the least and ratios in one load. Passes can overlap on the GPU, so passes summed can exceed the span. By dispatch: each dispatch of a lumped pass is its own pass (an extra pass begin and end each); by pass: today's passes, lumped. Spans: first start to last end, gaps (and other programs' work) included. CPU: this page's JavaScript to encode the frame, and the submit call.`
+  function showProfile () {
+    profileBox.style.display = opts.profile ? '' : 'none'
+    if (!opts.profile) return
+    const st = prof.stats(PROFILE_WINDOW)
+    const fmt = v => v.toFixed(2).padStart(7)
+    const row = (label, r, depth) => `${'  '.repeat(depth)}${label}`.padEnd(30) + (r ? `${fmt(r.mean)}${fmt(r.median)}${fmt(r.least)}` : '')
+    const lines = []
+    if (!canTime) lines.push('no timestamp-query on this adapter (Safari, phones):', 'CPU side timings only', '')
+    else {
+      lines.push(`Profile by ${opts.profileBy}, timestamps in steps of ${(prof.grain * 1000).toFixed(1)} us or less${prof.overflow ? `, ${prof.overflow} frames past the query set` : ''}`)
+      lines.push('ms'.padEnd(30) + '   mean    med  least')
+      // each row then its own rows under it, in the order first seen
+      const tree = (name, depth) => {
+        const r = st[name]
+        if (!r || (depth > 0 && r.mean === 0)) return // read 0 all window: a pass that no longer runs
+        lines.push(row(depth === 0 ? (name === 'sim' ? 'sim, a step' : 'draw, a frame') : name.slice(name.lastIndexOf('/') + 1), r, depth))
+        for (const k of Object.keys(st)) if (k.startsWith(name + '/') && !k.slice(name.length + 1).includes('/')) tree(k, depth + 1)
+      }
+      tree('sim', 0); tree('draw', 0)
+      lines.push(row('frame, passes summed', st['frame/passes'], 0))
+      lines.push(row('frame span', st['frame/span'], 0))
+      for (const k of ['sim', 'draw']) if (st['span/' + k]) lines.push(row(`${k} span (a frame)`, st['span/' + k], 1))
+    }
+    for (const [k, label] of [['cpu/encode', 'CPU encode'], ['cpu/submit', 'CPU submit'], ['cpu/interval', 'frame interval']]) if (st[k]) lines.push(row(label, st[k], 0))
+    if (st.steps) lines.push(`steps a frame ${st.steps.mean.toFixed(2)}`)
+    profileBox.textContent = lines.join('\n')
+  }
+  // window.tank3d.profile(): the same numbers as an object
+  function profile (window = PROFILE_WINDOW) {
+    return { on: opts.profile, by: opts.profileBy, timestamps: canTime, grain: prof.grain, timedFrames: prof.timedFrames, overflow: prof.overflow, window, particles: sim.n, sim: opts.sim, rows: prof.stats(window) }
   }
   // ---- Auto quality, the 2D lamp's Auto Pixels (src/app.js autoPixelsTick) grown to three knobs.
   // Robert, on 2D: "what if we do like a auto adjusting fps? Like goal is 35 fps, then we reduce
@@ -586,6 +616,7 @@ export async function start () {
   const HEADROOM = 0.85 // of the GPU's second the model may plan for
   const NO_GAIN = 1.15 // a step down must raise the frame rate by this much to stay
   const HOLD = 60
+  const AUTO_WINDOW = 12 // timed frames the model reads (one in AUTO_EVERY with Profile off: about a second)
   const hand = { detail: opts.detail, grain: opts.grain } // the top of the ladder (Resolution's is 1)
   // quiet: seconds not judged (the start's shader compiles, a new rung's textures and queue)
   const auto = { frames: 0, since: performance.now(), fps: 0, recent: [], slow: 0, fast: 0, failed: -1, failedUntil: 0, born: performance.now(), quiet: 2, log: [], lastDown: null, hold: 0, note: '', undos: 0, grainBarred: false }
@@ -606,14 +637,15 @@ export async function start () {
   // its pixels and its steps through the field (Detail, Grain), the splat and field by voxels, the
   // sim by particles (Grain cubed).
   function cost (r) {
-    const step = SIM_PHASES.reduce((t, p) => t + timing.pass[p], 0)
+    const W = AUTO_WINDOW
+    const step = prof.mean('sim', W)
     const g = r.grain / opts.grain
     const dt = r.detail / opts.detail
     const k = opts.handicap
-    const march = k * timing.pass.march * (r.resolution / opts.resolution) ** 2 * dt * g
-    const field = k * (timing.pass.splat + timing.pass.field) * dt ** 3 * g ** 3
+    const march = k * prof.mean('draw/march', W) * (r.resolution / opts.resolution) ** 2 * dt * g
+    const field = k * (prof.mean('draw/splat', W) + prof.mean('draw/field', W)) * dt ** 3 * g ** 3
     const pass = s => s < 1 || opts.aa === 3 // Anti-alias FXAA draws through the upscale at 1 too
-    const up = pass(r.resolution) ? k * (pass(opts.resolution) ? timing.pass.upscale : 0.5) : 0
+    const up = pass(r.resolution) ? k * (pass(opts.resolution) ? prof.mean('draw/upscale', W) : 0.5) : 0
     return { step: step * g ** 3, draw: march + field + up }
   }
   const stepsPerSecond = fps => Math.min(opts.pace * 60, 3 * fps)
@@ -741,38 +773,31 @@ export async function start () {
     }
     return { time: +s.time.toFixed(1), n: s.n, pots, free, out, below, above, side, outShare: free ? out / free : 0 }
   }
-  // Cost per pass, saturated (pilot two's benchPasses): the loop held, k steps (or k fields, or k
-  // marches) in one submission timed submit to done, the phases from the last step's timestamps.
+  // Cost, saturated (pilot two's benchPasses): the loop held, k steps (or k fields, or k marches) in
+  // one submission timed submit to done, untimed (the profiler gives every pass, live). The per pass
+  // timestamps and benchDraw's least and median of the march are Profile's now (profile()).
   async function benchPasses ({ k = 20, warm = 10 } = {}) {
     const keepPace = opts.pace
     opts.pace = 2
     await new Promise(resolve => { const f = () => (sim.time >= warm ? resolve() : setTimeout(f, 50)); f() })
     opts.pace = keepPace
     running = false
-    while (readBusy) await new Promise(resolve => setTimeout(resolve, 10))
     await device.queue.onSubmittedWorkDone()
     const c = camera()
     const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
-    const time = async (fn, stamped = false) => {
-      const e0 = device.createCommandEncoder(); fn(e0, 2, false); device.queue.submit([e0.finish()]); await device.queue.onSubmittedWorkDone()
-      const enc = device.createCommandEncoder(); fn(enc, k, stamped)
-      if (stamped && canTime) { enc.resolveQuerySet(querySet, 0, PHASES.length * 2, resolveBuf, 0); enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, PHASES.length * 16) }
+    const time = async fn => {
+      const e0 = device.createCommandEncoder(); fn(e0, 2); device.queue.submit([e0.finish()]); await device.queue.onSubmittedWorkDone()
+      const enc = device.createCommandEncoder(); fn(enc, k)
       const t0 = performance.now(); device.queue.submit([enc.finish()]); await device.queue.onSubmittedWorkDone()
       return +((performance.now() - t0) / k).toFixed(2)
     }
     const look = fieldLook()
     const f = renderer.field
     const row = { particles: sim.n, container: geo.describe, field: `${f.rx}x${f.ry}x${f.rz}`, px: `${canvas.width}x${canvas.height}` }
-    row.step = await time((e, m, stamped) => { for (let j = 0; j < m; j++) sim.step(e, FRAME, simOpts(), [], stamped && j === m - 1 ? timed : untimed) }, true)
-    if (canTime) {
-      await readBuf.mapAsync(GPUMapMode.READ)
-      const q = new BigInt64Array(readBuf.getMappedRange())
-      for (const p of SIM_PHASES) { const kq = PHASES.indexOf(p); row['step.' + p] = opts.sim !== 'flip' && HYBRID_PHASES.includes(p) ? 0 : +(Number(q[2 * kq + 1] - q[2 * kq]) / 1e6).toFixed(2) }
-      readBuf.unmap()
-    }
+    row.step = await time((e, m) => { for (let j = 0; j < m; j++) sim.step(e, FRAME, simOpts(), []) })
     row.fieldBuild = await time((e, m) => { for (let j = 0; j < m; j++) renderer.buildField(e, look) })
     row.resolution = opts.resolution
-    row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, tex.createView(), c, viewOpts(), geo, undefined, screenSize()) })
+    row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, tex.createView(), c, viewOpts(), geo, null, screenSize()) })
     row.frameAtPace = +(row.step * opts.pace + row.fieldBuild + row.march).toFixed(2)
     tex.destroy()
     running = true
@@ -780,59 +805,42 @@ export async function start () {
     nextFrame()
     return row
   }
-
-  // The draw at the current Resolution, n times one submission each, the loop held: the least and the
-  // median of the march's and the upscale's timestamps and of the wall time submit to done. The least
-  // is the pass's own cost when the GPU is shared (another tab's lamp adds its time to every reading).
-  // batch: instead, the march alone `batch` times in one submission, the wall time over batch. With
-  // the GPU busy elsewhere every pass's timestamps take in the other's time too, and so do these:
-  // compare configurations in alternation over several rounds, and trust the order more than the
-  // ratios (on a GPU held at 100% by another tab, 0.25 of the pixels still cost a third of 1).
-  async function benchDraw ({ n = 15, batch = 0 } = {}) {
-    if (!canTime && !batch) return null
+  // Whole frames as the loop makes them (steps steps, the field, the march into a texture), the
+  // profiler on or off as Profile is, the loop held, at most two in flight: the wall time a frame,
+  // submit to done, over frames frames. For the profiler's overhead: alternate Profile on and off.
+  async function benchFrames ({ frames = 120, steps = 1 } = {}) {
     running = false
-    if (batch) {
-      await device.queue.onSubmittedWorkDone()
-      const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
-      const e0 = device.createCommandEncoder(); renderer.buildField(e0, fieldLook()); device.queue.submit([e0.finish()]); await device.queue.onSubmittedWorkDone()
-      const enc = device.createCommandEncoder()
-      for (let j = 0; j < batch; j++) renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo, untimed, screenSize())
-      const t0 = performance.now()
-      device.queue.submit([enc.finish()])
-      await device.queue.onSubmittedWorkDone()
-      const ms = (performance.now() - t0) / batch
-      tex.destroy()
-      running = true; last = performance.now(); nextFrame()
-      return +ms.toFixed(2)
-    }
-    while (readBusy) await new Promise(resolve => setTimeout(resolve, 10))
     await device.queue.onSubmittedWorkDone()
-    const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
     const c = camera()
-    const look = fieldLook()
-    const runs = { field: [], march: [], upscale: [], wall: [] }
-    for (let j = 0; j < n; j++) {
-      const enc = device.createCommandEncoder()
-      renderer.buildField(enc, look, timed) // the same field every time (the lava is held), timed with the rest
-      renderer.drawView(enc, tex.createView(), c, viewOpts(), geo, timed, screenSize())
-      enc.resolveQuerySet(querySet, 0, PHASES.length * 2, resolveBuf, 0)
-      enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, PHASES.length * 16)
+    const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
+    const view = tex.createView()
+    let busy = 0
+    const one = () => {
       const t0 = performance.now()
+      const p = opts.profile && prof.begin(opts.profileBy) ? prof : null
+      const enc = device.createCommandEncoder()
+      encodeFrame(enc, steps, c, view, [], p)
+      const t1 = performance.now()
       device.queue.submit([enc.finish()])
-      await device.queue.onSubmittedWorkDone()
-      runs.wall.push(performance.now() - t0)
-      await readBuf.mapAsync(GPUMapMode.READ)
-      const q = new BigInt64Array(readBuf.getMappedRange())
-      const ms = p => { const k = PHASES.indexOf(p); return Number(q[2 * k + 1] - q[2 * k]) / 1e6 }
-      runs.field.push(ms('splat') + ms('field')); runs.march.push(ms('march')); runs.upscale.push(opts.resolution < 1 || opts.aa === 3 ? ms('upscale') : 0)
-      readBuf.unmap()
+      if (p) { prof.cpu('encode', t1 - t0); prof.cpu('submit', performance.now() - t1) }
+      prof.read(lastTimed); lastTimed = null
+      busy++
+      return device.queue.onSubmittedWorkDone().then(() => { busy-- })
     }
+    for (let j = 0; j < 4; j++) await one()
+    const t0 = performance.now()
+    const done = []
+    for (let j = 0; j < frames; j++) {
+      while (busy >= 2) await Promise.race(done.slice(-2))
+      done.push(one())
+    }
+    await Promise.all(done)
+    const ms = (performance.now() - t0) / frames
     tex.destroy()
     running = true
     last = performance.now()
     nextFrame()
-    const stat = a => { const s = a.slice().sort((x, y) => x - y); return { min: +s[0].toFixed(2), median: +s[s.length >> 1].toFixed(2) } }
-    return { resolution: opts.resolution, upscale: opts.upscale, px: `${Math.round(canvas.width * opts.resolution)}x${Math.round(canvas.height * opts.resolution)}`, field: stat(runs.field), march: stat(runs.march), up: stat(runs.upscale), wall: stat(runs.wall) }
+    return { profile: opts.profile, by: opts.profileBy, particles: sim.n, steps, ms: +ms.toFixed(3) }
   }
 
   // Lava time as fast as the GPU goes, no drawing (for measuring with the page out of sight): the
@@ -1015,8 +1023,9 @@ export async function start () {
     capture,
     trial,
     piecesOf,
-    benchDraw,
-    opts, defaults, timing, hidden, benchPasses, orbitCam, camera, renderer,
+    profile,
+    benchFrames,
+    opts, defaults, hidden, benchPasses, orbitCam, camera, renderer,
     get sim () { return sim },
     get geo () { return geo },
     auto,
