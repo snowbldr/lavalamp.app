@@ -144,6 +144,7 @@ const defaults = {
   debug: 'off',
   // Sparse field (render.js BRICKS_WGSL): the field's passes skip the 4 voxel bricks nothing was splatted near; the same field to the bit
   sparse: true,
+  leanSplat: true, // Lean splat (render.js splatWGSL lean): no atomic for a write that adds 0; the same field to the bit
   // Skip levels (render.js COARSE_UP_WGSL): the march crosses empty water in blocks of 4 voxels (1), up to 8 (2) or up to 16 (3)
   skipLevels: 3,
   paused: false
@@ -415,7 +416,8 @@ export async function start () {
   panel.append(autoRow)
   const drawRow = document.createElement('div')
   drawRow.className = 'modes'
-  drawRow.append(toggle('Sparse field', 'sparse', null, 'The field built only near the lava: the splat marks the 4 voxel bricks it writes, and the resolve, the coarse max and the halving skip the rest (85% of the volume is empty water), the accumulation cleared only where it was written. The same field to the bit (?sparse=0 the old way, for A/B)'))
+  drawRow.append(toggle('Sparse field', 'sparse', null, 'The field built only near the lava: the splat marks the 4 voxel bricks it writes, and the resolve, the coarse max and the halving skip the rest (85% of the volume is empty water), the accumulation cleared only where it was written. The same field to the bit (?sparse=0 the old way, for A/B)'),
+    toggle('Lean splat', 'leanSplat', null, 'With Sparse field: the splat leaves out an atomic add whose integer share is 0 (the kernel\'s outer shell, a colour channel near 0); the same field to the bit (?leanSplat=0 off)'))
   panel.append(drawRow)
   slider('Skip levels', 'skipLevels', 1, 3, 1, null, 'The march crosses empty water in blocks of up to 4 voxels (1, the old way), 8 (2) or 16 (3): fewer steps for a ray through nothing; the picture the same (?skipLevels=)')
   select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
@@ -517,7 +519,7 @@ export async function start () {
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
-  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse })
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, skipLevels: opts.skipLevels, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
   let last = performance.now()

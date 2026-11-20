@@ -36,7 +36,10 @@ import { computePhase } from './profile.js'
 // Debug view (DEBUG_NOTE below): the splat's debug build also counts each voxel's writes (dcnt) and, for
 // the band view, colours each particle by its class instead of its heat; the plain build is the text it
 // always was (the debug lines are left out of the string, not branched past).
-const splatWGSL = (debug, sparse = debug) => /* wgsl */`
+// Lean splat (lean): a write whose integer share is 0 (the kernel's outer shell, where (1 - q)^3 times
+// 1024 is under 1, and a colour channel the theme leaves near 0) adds nothing to the u32 sums, so its
+// atomic is left out; the sums, and so the field, are the same to the bit.
+const splatWGSL = (debug, sparse = debug, lean = false) => /* wgsl */`
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read> V: array<vec4f>;
@@ -112,10 +115,17 @@ fn heatColor(u0: f32) -> vec3f {
           let a = 1.0 - q;
           let w = a * a * a * WR * bead;
           let kk = u32(x) + R.dims.x * (u32(y) + R.dims.y * u32(z));
-          atomicAdd(&racc[kk], u32(w));
+          ${lean ? `let wi = u32(w);
+          if (wi > 0u) {
+            atomicAdd(&racc[kk], wi);
+            let cr = u32(w * col.r); let cg = u32(w * col.g); let cb = u32(w * col.b);
+            if (cr > 0u) { atomicAdd(&racc[Vn + kk], cr); }
+            if (cg > 0u) { atomicAdd(&racc[2u * Vn + kk], cg); }
+            if (cb > 0u) { atomicAdd(&racc[3u * Vn + kk], cb); }
+          }` : `atomicAdd(&racc[kk], u32(w));
           atomicAdd(&racc[Vn + kk], u32(w * col.r));
           atomicAdd(&racc[2u * Vn + kk], u32(w * col.g));
-          atomicAdd(&racc[3u * Vn + kk], u32(w * col.b));
+          atomicAdd(&racc[3u * Vn + kk], u32(w * col.b));`}
           ${debug ? 'atomicAdd(&dcnt[kk], 1u);' : ''}
         }
       }
@@ -991,9 +1001,14 @@ export function createRenderer (device, format) {
   const splatPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(splatWGSL(false), 'splat'), entryPoint: 'splat' } })
   const resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(resolveWGSL(false), 'resolve'), entryPoint: 'resolve' } })
   const halfPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(halfWGSL(false), 'half'), entryPoint: 'half' } })
-  // Sparse field's (BRICKS_WGSL)
+  // Sparse field's (BRICKS_WGSL); Lean splat's shares the sparse splat's bind groups, so their layout is
+  // made by hand (a default layout's bind group layout cannot be shared with another pipeline)
+  const C = GPUShaderStage.COMPUTE
+  const bgl = entries => device.createPipelineLayout({ bindGroupLayouts: [device.createBindGroupLayout({ entries: entries.map(([binding, kind]) => ({ binding, visibility: C, ...kind })) })] })
+  const U = { buffer: { type: 'uniform' } }; const RO = { buffer: { type: 'read-only-storage' } }; const RW = { buffer: { type: 'storage' } }
+  const splatPL = bgl([[0, U], [1, RO], [2, RW], [3, U], [4, RO], [8, RW]])
   const sp = {
-    splat: device.createComputePipeline({ layout: 'auto', compute: { module: mod(splatWGSL(false, true), 'splat sparse'), entryPoint: 'splat' } }),
+    splat: device.createComputePipeline({ layout: splatPL, compute: { module: mod(splatWGSL(false, true), 'splat sparse'), entryPoint: 'splat' } }),
     resolve: device.createComputePipeline({ layout: 'auto', compute: { module: mod(resolveWGSL(true), 'resolve sparse'), entryPoint: 'resolve' } }),
     clear: device.createComputePipeline({ layout: 'auto', compute: { module: mod(CLEAR_WGSL, 'clear bricks'), entryPoint: 'clearBricks' } }),
     half: device.createComputePipeline({ layout: 'auto', compute: { module: mod(halfWGSL(true), 'half sparse'), entryPoint: 'half' } }),
@@ -1030,6 +1045,7 @@ export function createRenderer (device, format) {
   // per field buffers in state.debug, made with them
   const DEBUG_STATS = 1552 // u32s: 16 sums, then histograms of the steps a pixel (1024), skips (256), fine steps (256)
   let debugPipes = null
+  sp.splatLean = device.createComputePipeline({ layout: splatPL, compute: { module: mod(splatWGSL(false, true, true), 'splat lean'), entryPoint: 'splat' } })
   function debugPipesOf () {
     if (debugPipes) return debugPipes
     const m = mod(marchWGSL(true), 'march debug')
@@ -1150,7 +1166,7 @@ export function createRenderer (device, format) {
       encoder.clearBuffer(d.cnt)
       device.queue.writeBuffer(debugPipes.dsp, 0, new Uint32Array([o.debug, 14 * s.sim.nodes, o.flip ? 1 : 0, 0]))
       splat.run(debugPipes.splat, d.splatBG[s.parity], 'splat', Math.ceil(s.sim.n / WG))
-    } else if (sparse) splat.run(sp.splat, sb.splatBG, 'splat', Math.ceil(s.sim.n / WG))
+    } else if (sparse) splat.run(o.leanSplat === false ? sp.splat : sp.splatLean, sb.splatBG, 'splat', Math.ceil(s.sim.n / WG))
     else splat.run(splatPipe, s.splatBG, 'splat', Math.ceil(s.sim.n / WG))
     splat.end()
     const field = computePhase(encoder, prof, 'draw/field')
