@@ -25,6 +25,16 @@
 // The 2D lamp's answer (app.js FLOOR_HIDDEN): the floor a little below the screen, the pool deepened
 // by as much (sim.js createSim, geo.hidden), so the visible pool is as deep as before.
 //
+// And the floor in Fit is flat (Robert: "on fit to view , we need to keep the bottom flat. It should
+// extend down from the current window bottom. This is because otherwise when the pots fire the ground
+// becomes bare which doesn't look good."): the view's bottom plane slopes down into the monitor, and
+// a floor on it left the front of the pool shallow, so a firing pot drew the lava off and showed bare
+// floor. The floor is level at the view's lowest point, the back panel's bottom edge, `under` spacings
+// lower still; the side walls and the ceiling still follow the view. The pool fills to a level top
+// (geo.hidden is the floor's depth under the screen's bottom edge at the glass), so the wedge
+// between the view's bottom plane and the floor is lava, out of sight at the front, and more of the
+// pool shows at the back.
+//
 // The cylinder (Robert: "a cylinder instead of a box. Again big enough so the top and the bottom fill
 // the whole screen at the back and wide enough that it fills the whole screen and being viewed from
 // the outside, then we rotate the lavalamp while it's playing"): upright, its axis the y axis at
@@ -84,9 +94,9 @@ export function buildGeometry (o, aspect) {
   if (o.fit) {
     const sx = Ws / (2 * L)
     const sy = Hs / (2 * L)
-    hidden = (o.under ?? 0) * SPACING
-    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, -sy], hidden), plane([0, 1, -sy], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
-    lines = [-hidden, -sy, Hs, sy]
+    hidden = (o.under ?? 0) * SPACING + sy * D // level, at the back panel's bottom edge and under spacings lower
+    planes = [plane([-1, 0, -sx], Ws / 2), plane([1, 0, -sx], Ws / 2), plane([0, -1, 0], hidden), plane([0, 1, -sy], Hs), plane([0, 0, -1], 0), plane([0, 0, 1], D)]
+    lines = [-hidden, 0, Hs, sy]
   } else {
     const fy = Hs / 2 - Hs / 2 * k
     const cy = Hs / 2 + Hs / 2 * k

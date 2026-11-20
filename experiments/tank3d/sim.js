@@ -1064,7 +1064,9 @@ export const FIRE_DEFAULTS = {
 // 17.39, 17.56, 17.65, 17.93 at lava time 10 to 51 (the lattice it starts from is 14.7). Tried first,
 // the bulk's own running mean as the target (pilot one's mean taken out): it crept 14.6 to 16.3 in 60
 // s two sided, and fell to 11.8 one sided as the pool swelled.
-export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0.5, iters: 20, packing: 0.1, suck: true, bandNear: 1, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
+// Robert's first tune ("this is what's looking good so far, for FLIP N RELAX. Let's start here"): FLIP 0 (pure
+// PIC, a thick calm bulk), 8 sweeps, Packing 0.5; the pilot's were FLIP 0.5, 20 sweeps, Packing 0.1.
+export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
 const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
 const WARMUP = 0.5
