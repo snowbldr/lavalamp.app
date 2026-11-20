@@ -202,9 +202,28 @@ const COARSE_WGSL = /* wgsl */`
   textureStore(coarse, id, vec4f(m, 0.0, 0.0, 1.0));
 }
 `
+// Round droplets' gate (MARCH_WGSL cut): the coarse max over each block and its 26 neighbours, read
+// filtered, so wherever it is low there is no bigger lava within a block or so, and it changes smoothly
+// from block to block (a gate read per block left a seam where a piece crossed two).
+const GATE_WGSL = /* wgsl */`
+@group(0) @binding(0) var coarseT: texture_3d<f32>;
+@group(0) @binding(1) var gate: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4) fn dilate(@builtin(global_invocation_id) id: vec3u) {
+  let cd = vec3i(textureDimensions(coarseT));
+  let p = vec3i(id);
+  if (any(p >= cd)) { return; }
+  var m = 0.0;
+  for (var k = 0; k < 27; k++) {
+    let q = clamp(p + vec3i(k % 3, (k / 3) % 3, k / 9) - 1, vec3i(0), cd - vec3i(1));
+    m = max(m, textureLoad(coarseT, q, 0).x);
+  }
+  textureStore(gate, p, vec4f(m, 0.0, 0.0, 1.0));
+}
+`
 const MARCH_WGSL = /* wgsl */`
 struct U {
-  cam: vec4f, fwd: vec4f, right: vec4f, up: vec4f,
+  cam: vec4f,     // position xyz, w: Round droplets (1 on)
+  fwd: vec4f, right: vec4f, up: vec4f,
   field: vec4f,   // origin xyz, voxel
   dims: vec4f,    // voxels xyz, iso
   bg: vec4f,      // background, w: the peek walls' amount
@@ -219,6 +238,7 @@ struct U {
 @group(0) @binding(2) var coarseT: texture_3d<f32>;
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var smoothT: texture_3d<f32>;
+@group(0) @binding(5) var gateT: texture_3d<f32>;
 
 struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
@@ -321,9 +341,83 @@ fn contrast() -> vec3f {
   return select(vec3f(0.0), vec3f(0.62), lum < 0.5);
 }
 
+// Round droplets. Robert, of a sliced spray up close: "do the small ones have to be so blocky?" A
+// droplet of one to a few particles is one to three voxels across, and the trilinear field the march cut
+// bends at every voxel face, so its surface was a few flat patches meeting at creases: a diamond, a
+// sliver, a polygon. Measured on a CPU copy of the splat and the tent (silhouettes along two views,
+// three pieces each, the contour's sharpest turn between 2 degree steps, a circle's being 2): trilinear
+// lone 80 degrees, pair 47, four 38, nine 46; the radius off its mean by 39%, 31%, 18%, 23%; and a lone
+// particle 0.39 voxels across its middle (the beads' half spacing is 0.75), hidden in 2 of 6 views
+// (peak 0.495 against the iso). Where a droplet is, the march cuts the Catmull-Rom cubic through the
+// same voxels instead: it passes through the voxels, so the sizes stay the field's and a lone bead
+// crosses near its half spacing (0.68 to 0.71), and it is smooth across the faces. All 64 voxels (27
+// trilinear taps, as the upscale's 2D one): sharpest turn 3.6, 4.6, 4.8, 6.0 degrees, radius off 11%, 9%,
+// 9%, 11%, none hidden. The centre and the six face taps only, renormalised (here): 11, 5.2, 5.1, 5.9
+// degrees, 10%, 9%, 9%, 11%, none hidden, alike on screen at 4x, and the march over a sliced spray
+// +0.20 ms in a batch of 30 at the front view (1.07 ms off) and +0.6 close up in Peek (1.14 off),
+// against +0.31 and +1.0 for 27 (with 19 taps, the corners left out, as good as 27). Tried first, the
+// cubic B-spline (smooth, 8 taps, as the normals'): it is not interpolating, it blurs, and a lone bead's
+// peak fell to 0.44, hidden in every view, pairs to nines 15% smaller. Where: samples within ROUND_BAND
+// under the iso, where the gate (GATE_WGSL, the coarse max around) is under ROUND_LO, fading out by
+// ROUND_HI. Measured on the lamp: pieces of a few to about twenty particles peak 0.5 to 0.93; a big
+// blob's field reaches 1.05 within two voxels of 99% of its surface, and the gate looks wider; drawn with
+// it on and off, not a pixel changed farther than 30 px from a piece under 100 particles.
+const ROUND_BAND = 0.15;
+const ROUND_LO = 0.95;
+const ROUND_HI = 1.05;
+fn catmullRom(g: vec3f) -> f32 {
+  let t1 = floor(g - 0.5) + 0.5;
+  let f = g - t1;
+  let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  let w3 = f * f * (-0.5 + 0.5 * f);
+  let w12 = w1 + w2;
+  // each axis's three taps: the outer two and the middle pair as one trilinear tap
+  let w = array<vec3f, 3>(w0, w12, w3);
+  let q = array<vec3f, 3>(t1 - 1.0, t1 + w2 / w12, t1 + 2.0);
+  var ws = w12.x * w12.y * w12.z;
+  var s = ws * dens(q[1]);
+  for (var j = 0; j < 3; j += 2) {
+    let wx = w[j].x * w12.y * w12.z;
+    let wy = w12.x * w[j].y * w12.z;
+    let wz = w12.x * w12.y * w[j].z;
+    s += wx * dens(vec3f(q[j].x, q[1].y, q[1].z)) + wy * dens(vec3f(q[1].x, q[j].y, q[1].z)) + wz * dens(vec3f(q[1].x, q[1].y, q[j].z));
+    ws += wx + wy + wz;
+  }
+  return s / ws;
+}
+// how much of a droplet there is at g: 1 a droplet, 0 near a big blob (or Round droplets off)
+fn droplet(g: vec3f) -> f32 {
+  if (u.cam.w < 0.5) { return 0.0; }
+  let m = textureSampleLevel(gateT, samp, g / (4.0 * vec3f(textureDimensions(gateT))), 0.0).x;
+  return 1.0 - smoothstep(ROUND_LO, ROUND_HI, m);
+}
+// the density the surface is cut from: the trilinear field, the cubic where a droplet is, k of it
+// (droplet's, read once for a sample and kept for its hit's refinements and Anti-alias's)
+fn cutK(g: vec3f, k: f32) -> f32 {
+  let v = dens(g);
+  if (k <= 0.0 || v < u.dims.w - ROUND_BAND) { return v; }
+  return mix(v, catmullRom(g), k);
+}
+// k for a sample of density v at g: 0 unless it is near the iso (an if, not a select: a select read
+// the gate, and the march the cubic, for every sample, the march half again as dear)
+fn dropAt(g: vec3f, v: f32) -> f32 {
+  if (v < u.dims.w - ROUND_BAND) { return 0.0; }
+  return droplet(g);
+}
+// a block is skipped under the iso, or where a droplet may be, under it less 0.1: the cubic overshoots
+// its voxels by a little (a lone bead's 0.495 to 0.57). Only there, so a big blob's rays are as before.
+fn skip(cv: vec3i, iso: f32, drops: bool) -> bool {
+  let m = textureLoad(coarseT, cv, 0).x;
+  if (m >= iso) { return false; }
+  if (!drops || m < iso - 0.1) { return true; }
+  return textureLoad(gateT, cv, 0).x >= ROUND_HI;
+}
 // pk: the highest local peak of the density the ray passed before its hit (or along all of it on a
-// miss), at world t pt: how near it came to lava it did not hit, for Anti-alias (fs); -1 none.
-struct Hit { ok: bool, t: f32, inside: bool, wall: bool, pk: f32, pt: f32 }
+// miss), at world t pt: how near it came to lava it did not hit, for Anti-alias (fs); -1 none. k, pkK:
+// Round droplets' share at the hit and at the peak.
+struct Hit { ok: bool, t: f32, inside: bool, wall: bool, pk: f32, pt: f32, k: f32, pkK: f32 }
 fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
   let s = u.field.w;
   let iso = u.dims.w;
@@ -333,45 +427,55 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
   let cdim = vec3i(textureDimensions(coarseT));
   let inv = 1.0 / select(d, vec3f(1e-6), abs(d) < vec3f(1e-6));
   var h: Hit;
-  h.ok = false; h.wall = false; h.inside = false; h.pk = -1.0; h.pt = t0;
-  if (dens(og) >= iso) { h.ok = true; h.t = t0; h.wall = true; return h; }
+  h.ok = false; h.wall = false; h.inside = false; h.pk = -1.0; h.pt = t0; h.k = 0.0; h.pkK = 0.0;
+  { let v = dens(og); h.k = dropAt(og, v); if (cutK(og, h.k) >= iso) { h.ok = true; h.t = t0; h.wall = true; return h; } }
+  let drops = u.cam.w > 0.5;
   var t = 0.0;
   var tPrev = 0.0;
   // the last two samples (-1: none since the start or a skip) and the last one's t
   var d0 = -1.0;
   var d1 = -1.0;
   var t1s = 0.0;
+  var k1 = 0.0;
   for (var k = 0; k < 900; k++) {
     if (t > tEnd) { break; }
     let g = og + d * t;
     let cv = vec3i(floor(g / block));
-    if (all(cv >= vec3i(0)) && all(cv < cdim) && textureLoad(coarseT, cv, 0).x < iso) {
+    if (all(cv >= vec3i(0)) && all(cv < cdim) && skip(cv, iso, drops)) {
       let bmin = vec3f(cv) * block;
       // the far face by inv's sign, not d's: a ray with d.y exactly 0 (the middle row of a view an odd
       // number of pixels high, 1255 on Robert's screen) has inv.y = +1e6 and the low face behind it, so
       // every skip was 0.02 voxels and the ray gave up before the lava: a dark line across the middle
       let tx = (select(bmin, bmin + block, inv > vec3f(0.0)) - g) * inv;
-      if (d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; }
+      if (d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; h.pkK = k1; }
       d0 = -1.0; d1 = -1.0;
       tPrev = t;
       t += max(min(tx.x, min(tx.y, tx.z)), 0.0) + 0.02;
       continue;
     }
-    let dv = dens(g);
-    if (dv < d1 && d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; }
-    d0 = d1; d1 = dv; t1s = t;
+    let v = dens(g);
+    var kd = 0.0;
+    var dv = v;
+    if (drops) { kd = dropAt(g, v); }
+    if (kd > 0.0) { dv = mix(v, catmullRom(g), kd); }
+    if (dv < d1 && d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; h.pkK = k1; }
+    d0 = d1; d1 = dv; t1s = t; k1 = kd;
     if (dv >= iso) {
       var a = tPrev;
       var b = t;
-      for (var j = 0; j < 7; j++) {
+      // in a droplet four halvings, each a cubic (a thirty second of a voxel, under a pixel up close)
+      for (var j = 0; j < select(7, 4, kd > 0.0); j++) {
         let m = 0.5 * (a + b);
-        if (dens(og + d * m) >= iso) { b = m; } else { a = m; }
+        if (cutK(og + d * m, kd) >= iso) { b = m; } else { a = m; }
       }
       h.ok = true;
       h.t = t0 + b * s;
+      h.k = kd;
       return h;
     }
     tPrev = t;
+    // half a voxel, in a droplet too: a quarter there changed 140 pixels of a sliced spray, none by more
+    // than 32 levels (Anti-alias's climb finds a chord the steps miss), and cost 0.3 ms
     t += 0.5;
   }
   return h;
@@ -492,24 +596,24 @@ fn lavaAt(p: vec3f, d: vec3f, t: f32, s: Span, wall: bool, front: bool) -> vec3f
 // pixel is surely all lava or all not: measured at Detail medium 1.06 at Blob size 1 (0.78 at 1.7, 0.44 at
 // 3), and a voxel at Detail coarse is 1.5 times as wide, so its gradient per voxel is that much steeper.
 const G_MAX = 1.6;
-fn gradM(g: vec3f) -> vec3f {
+fn gradM(g: vec3f, kc: f32) -> vec3f {
   let e = 0.5;
-  return vec3f(dens(g + vec3f(e, 0.0, 0.0)) - dens(g - vec3f(e, 0.0, 0.0)),
-    dens(g + vec3f(0.0, e, 0.0)) - dens(g - vec3f(0.0, e, 0.0)),
-    dens(g + vec3f(0.0, 0.0, e)) - dens(g - vec3f(0.0, 0.0, e))) / (2.0 * e);
+  return vec3f(cutK(g + vec3f(e, 0.0, 0.0), kc) - cutK(g - vec3f(e, 0.0, 0.0), kc),
+    cutK(g + vec3f(0.0, e, 0.0), kc) - cutK(g - vec3f(0.0, e, 0.0), kc),
+    cutK(g + vec3f(0.0, 0.0, e), kc) - cutK(g - vec3f(0.0, 0.0, e), kc)) / (2.0 * e);
 }
 // a pixel's width, in voxels, at ray distance t
 fn pixelAt(t: f32) -> f32 { return u.cyl.w * max(t, 1e-3) / u.field.w; }
 // the density's highest point along the ray near t, between lo and hi: a few halvings of a hill climb
-fn climb(o: vec3f, d: vec3f, t: f32, v: f32, lo: f32, hi: f32) -> vec2f {
+fn climb(o: vec3f, d: vec3f, t: f32, v: f32, lo: f32, hi: f32, kc: f32) -> vec2f {
   var tm = t;
   var m = v;
   var st = 0.25 * u.field.w;
   for (var k = 0; k < 3; k++) {
     let ta = max(tm - st, lo);
     let tb = min(tm + st, hi);
-    let a = dens(toGrid(o + d * ta));
-    let b = dens(toGrid(o + d * tb));
+    let a = cutK(toGrid(o + d * ta), kc);
+    let b = cutK(toGrid(o + d * tb), kc);
     if (a > m) { m = a; tm = ta; }
     if (b > m) { m = b; tm = tb; }
     st *= 0.5;
@@ -549,20 +653,20 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
       // the chord from the hit: deep enough to cover the pixel for sure (by G_MAX), or out again
       let w = pixelAt(h.t);
       let deep = 0.5 * w * G_MAX;
-      var m = dens(toGrid(o + d * h.t));
+      var m = cutK(toGrid(o + d * h.t), h.k);
       var tm = h.t;
       var tt = h.t;
       var tOut = -1.0;
       for (var k = 0; k < 12; k++) {
         tt += 0.5 * vs;
         if (tt > t1 || m - iso > deep) { break; }
-        let dv = dens(toGrid(o + d * tt));
+        let dv = cutK(toGrid(o + d * tt), h.k);
         if (dv > m) { m = dv; tm = tt; }
         if (dv < iso) { tOut = tt; break; }
       }
       if (tOut > 0.0 && m - iso <= deep) {
-        let c = climb(o, d, tm, m, h.t, tOut);
-        var gr = gradM(toGrid(o + d * c.x));
+        let c = climb(o, d, tm, m, h.t, tOut, h.k);
+        var gr = gradM(toGrid(o + d * c.x), h.k);
         gr -= dot(gr, d) * d;
         let cov = clamp(0.5 + (c.y - iso) / max(length(gr), 1e-4) / w, 0.0, 1.0);
         if (cov < 1.0) {
@@ -579,8 +683,8 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
     // a peak passed before the hit (or on a miss): lava within half a pixel, drawn over by its share
     let w = pixelAt(h.pt);
     if (iso - h.pk < w * G_MAX) {
-      let c = climb(o, d, h.pt, h.pk, t0, select(t1, h.t, h.ok));
-      var gr = gradM(toGrid(o + d * c.x));
+      let c = climb(o, d, h.pt, h.pk, t0, select(t1, h.t, h.ok), h.pkK);
+      var gr = gradM(toGrid(o + d * c.x), h.pkK);
       gr -= dot(gr, d) * d;
       let gl = max(length(gr), 1e-4);
       let out = (iso - c.y) / gl;
@@ -691,6 +795,7 @@ export function createRenderer (device, format) {
   const halfPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(HALF_WGSL, 'half'), entryPoint: 'half' } })
   const blurPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(BLUR_WGSL, 'blur'), entryPoint: 'blur' } })
   const coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(COARSE_WGSL, 'coarse'), entryPoint: 'coarsen' } })
+  const gatePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(GATE_WGSL, 'gate'), entryPoint: 'dilate' } })
   const marchModule = mod(MARCH_WGSL, 'march')
   const marchPipe = device.createRenderPipeline({
     layout: 'auto',
@@ -733,15 +838,17 @@ export function createRenderer (device, format) {
     const blurB = halfTex()
     const cx = Math.ceil(rx / 4); const cy = Math.ceil(ry / 4); const cz = Math.ceil(rz / 4)
     const coarseTex = device.createTexture({ dimension: '3d', size: [cx, cy, cz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
+    const gateTex = device.createTexture({ dimension: '3d', size: [cx, cy, cz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
     const splatBG = device.createBindGroup({ layout: splatPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: sim.posBuf } }, { binding: 2, resource: { buffer: racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: sim.densBuf } }] })
     const resolveBG = device.createBindGroup({ layout: resolvePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: racc } }, { binding: 2, resource: fieldTex.createView() }] })
     const halfBG = device.createBindGroup({ layout: halfPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: blurB.createView() }] })
     const blurBG = [[blurB, blurA], [blurA, blurB], [blurB, smoothTex]].map(([a, b], k) => device.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: blurBufs[k] } }, { binding: 1, resource: a.createView() }, { binding: 2, resource: b.createView() }] }))
     const coarseBG = device.createBindGroup({ layout: coarsePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: coarseTex.createView() }] })
-    const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }] })
+    const gateBG = device.createBindGroup({ layout: gatePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: coarseTex.createView() }, { binding: 1, resource: gateTex.createView() }] })
+    const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: gateTex.createView() }] })
     const marchBG = marchWith(fieldTex)
     const marchSmoothBG = marchWith(smoothTex)
-    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, marchBG, marchSmoothBG, fieldTex, smoothTex, blur: [0, 0], owned: [racc, fieldTex, coarseTex, smoothTex, blurA, blurB] }
+    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, 0, 0]))
   }
   // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
@@ -780,6 +887,8 @@ export function createRenderer (device, format) {
     pass.dispatchWorkgroups(Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
     pass.setPipeline(coarsePipe); pass.setBindGroup(0, s.coarseBG)
     pass.dispatchWorkgroups(Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    pass.setPipeline(gatePipe); pass.setBindGroup(0, s.gateBG)
+    pass.dispatchWorkgroups(Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
     if (s.blur[1] > 0) {
       const [hx, hy, hz] = s.hd.map(d => Math.ceil(d / 4))
       pass.setPipeline(halfPipe); pass.setBindGroup(0, s.halfBG)
@@ -790,7 +899,8 @@ export function createRenderer (device, format) {
     pass.end()
   }
   // c: { pos, fwd, right, up, tanHalf, aspect }; o: iso, bg {r, g, b}, wall, spec, rim, diffuse,
-  // edge, peek, depthShade, upscale (0 bilinear, 1 cubic, 2 smooth edges), aa (Anti-alias) and aaWidth; geo: geometry.js; size: the view's
+  // edge, peek, depthShade, upscale (0 bilinear, 1 cubic, 2 smooth edges), aa (Anti-alias) and aaWidth, roundDrops (Round
+  // droplets, 1 on); geo: geometry.js; size: the view's
   // { w, h } and the march's scale of it (Resolution)
   function drawView (encoder, view, c, o, geo, passes = () => ({}), size = null) {
     const s = state
@@ -802,7 +912,7 @@ export function createRenderer (device, format) {
     const tw = scaled ? Math.max(1, Math.round(size.w * size.scale)) : (size ? size.w : 1)
     const th = scaled ? Math.max(1, Math.round(size.h * size.scale)) : (size ? size.h : 1)
     const uf = new Float32Array(18 * 4)
-    uf.set([...c.pos, 0, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, 0,
+    uf.set([...c.pos, o.roundDrops ?? 1, ...c.fwd, c.tanHalf, ...c.right, c.aspect, ...c.up, 0,
       ...s.origin, s.vox, s.rx, s.ry, s.rz, o.iso,
       o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, o.wall,
       o.spec, o.rim, o.diffuse, o.edge,

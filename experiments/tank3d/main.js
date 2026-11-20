@@ -89,6 +89,7 @@ const defaults = {
   target: 35,
   handicap: 1, // for measuring: the draw done this many times over, a GPU this much slower at drawing
   beads: 1, // droplets drawn as beads however small (render.js DROP); 0: under four or five particles they vanished
+  roundDrops: 1, // Round droplets: droplets cut from the cubic through the voxels (render.js catmullRom, Robert: "do the small ones have to be so blocky?"); 0 the trilinear field, diamonds and slivers
   smooth: 1, // Normals in the panel: the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
   // The 2D lamp's Smooth and Blend (render.js BLUR_WGSL), radii in particle spacings: the field the
   // surface is shaded from, blurred (the density for the normal, the heat colour wider); the shape is
@@ -372,6 +373,7 @@ export async function start () {
   slider('Smooth', 'blur', 0, 8, 0.1, null, 'The field the surface is shaded from, blurred: radius in particle spacings, so the particles\' bumps no longer show in the light (the 2D lamp\'s Smooth); the shape is not blurred; 0 none')
   slider('Blend', 'blend', 0, 12, 0.1, null, 'The heat colour blurred, radius in particle spacings, never less than Smooth (the 2D lamp\'s Blend)')
   slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more; 0: under four or five particles nothing is drawn')
+  select('Round droplets', 'roundDrops', [[0, 'off'], [1, 'on']])
   heading('Quality')
   slider('Resolution', 'resolution', 0.25, 1, 0.05, () => byHand('resolution'), 'The lava drawn at this share of the screen\'s pixels, then scaled up: 0.5 is a quarter of the pixels and about a quarter of the march')
   select('Upscale', 'upscale', [[0, 'bilinear'], [1, 'cubic'], [2, 'smooth edges']])
@@ -443,7 +445,7 @@ export async function start () {
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear } })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
-  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
+  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops })
   let last = performance.now()
   let frame = 0
   let running = true
