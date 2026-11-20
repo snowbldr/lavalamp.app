@@ -33,13 +33,19 @@
 
 import { computePhase } from './profile.js'
 
-const SPLAT_WGSL = /* wgsl */`
+// Debug view (DEBUG_NOTE below): the splat's debug build also counts each voxel's writes (dcnt) and, for
+// the band view, colours each particle by its class instead of its heat; the plain build is the text it
+// always was (the debug lines are left out of the string, not branched past).
+const splatWGSL = debug => /* wgsl */`
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read> V: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> racc: array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> prevAt: vec4u;
 @group(0) @binding(4) var<storage, read> F: array<f32>;
+${debug ? `@group(0) @binding(5) var<storage, read_write> dcnt: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read> GF: array<f32>;
+@group(0) @binding(7) var<uniform> dsp: vec4u; // x: view (5 band), y: the bulk flags' offset in GF, z: FLIP N RELAX on` : ''}
 const WR = 1024.0;
 // Droplets. Robert: "when I slice the lava, and rarely on it's own, it creates tiny droplets that don't
 // render, then after they settle into big enough globs they suddenly appear again". A lone particle's
@@ -76,7 +82,11 @@ fn heatColor(u0: f32) -> vec3f {
   if (prevAt.z > 0u) { mass = F[prevAt.z + i]; if (mass <= 0.0) { return; } }
   let p = mix(V[prevAt.x + i], V[i], R.k.z);
   let u = round(p.w * R.k.w * 2047.0) / 2047.0;
-  let col = heatColor(u);
+  ${debug ? 'var' : 'let'} col = heatColor(u);
+  ${debug ? `if (dsp.x == 5u) {
+    let isBulk = dsp.z == 1u && GF[dsp.y + i] > 0.5;
+    col = select(select(vec3f(1.0, 0.3, 0.12), vec3f(0.15, 0.4, 1.0), isBulk), vec3f(0.2, 1.0, 0.35), mass > 1.0);
+  }` : ''}
   let dl = max(1.0 - F[prevAt.y + i] / DROP, 0.0);
   let bead = 1.0 + R.at.w * dl * dl;
   let pr = (p.xyz - R.origin.xyz) / R.origin.w;
@@ -99,6 +109,7 @@ fn heatColor(u0: f32) -> vec3f {
           atomicAdd(&racc[Vn + kk], u32(w * col.r));
           atomicAdd(&racc[2u * Vn + kk], u32(w * col.g));
           atomicAdd(&racc[3u * Vn + kk], u32(w * col.b));
+          ${debug ? 'atomicAdd(&dcnt[kk], 1u);' : ''}
         }
       }
     }
@@ -226,7 +237,83 @@ const GATE_WGSL = /* wgsl */`
   textureStore(gate, p, vec4f(m, 0.0, 0.0, 1.0));
 }
 `
-const MARCH_WGSL = /* wgsl */`
+// Debug view (Robert: "can we profile gpu executions? like gpu pprofs?"). Timestamps price a pass,
+// not where inside it the work goes, so the march's debug build counts its own work per pixel and
+// draws that in place of the lava: the coarse skips, the fine half voxel steps, the bisection's
+// halvings, Anti-alias's steps (its chord, its climbs, its gradients and its second march) and the
+// shadings; which pixels took Round droplets' cubic and Anti-alias's paths; the splat's writes per voxel
+// along the ray. It is a second pipeline built from this text with the debug lines in (debug true),
+// made the first time a view is chosen: the plain pipeline's text has none of them, so off costs
+// nothing. With stats on (dbu.y 1) each pixel also adds into dbs: the counts summed and a histogram
+// of the steps a pixel, read back by window.tank3d.debugStats().
+const DEBUG_WGSL = /* wgsl */`
+struct DB { mode: u32, stats: u32, scale: f32, pad: f32 }
+@group(0) @binding(6) var<uniform> dbu: DB;
+@group(0) @binding(7) var<storage, read_write> dbs: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read> dcnt: array<u32>;
+var<private> dc: vec4u; // coarse skips, fine steps, bisection halvings, Anti-alias's steps
+var<private> dsh: u32; // shadings (lavaAt)
+var<private> dpath: u32; // 1 the cubic (Round droplets), 2 Anti-alias's chord, 4 its peak, 8 an edge blended
+var<private> daa: bool; // counting inside Anti-alias's second march
+var<private> dhit: bool;
+fn dSkip() { if (daa) { dc.w += 1u; } else { dc.x += 1u; } }
+fn dFine() { if (daa) { dc.w += 1u; } else { dc.y += 1u; } }
+fn dBis() { if (daa) { dc.w += 1u; } else { dc.z += 1u; } }
+`
+const DEBUG_FS = /* wgsl */`
+// a heat ramp: black, blue, cyan, yellow, red, white
+fn heatRamp(x0: f32) -> vec3f {
+  let x = clamp(x0, 0.0, 1.0) * 5.0;
+  let c = array<vec3f, 6>(vec3f(0.0), vec3f(0.1, 0.2, 1.0), vec3f(0.0, 0.9, 1.0), vec3f(1.0, 0.95, 0.1), vec3f(1.0, 0.15, 0.05), vec3f(1.0));
+  let k = min(u32(x), 4u);
+  return mix(c[k], c[k + 1u], x - f32(k));
+}
+// the splat's most writes into one voxel along the ray, through the field's box
+fn splatLoad(uv: vec2f) -> f32 {
+  let o = u.cam.xyz;
+  let d = normalize(u.fwd.xyz + uv.x * u.fwd.w * u.right.w * u.right.xyz + (u.up.w + uv.y * u.fwd.w) * u.up.xyz);
+  let b = boxSpan(o, d);
+  if (b.y <= max(b.x, 0.0)) { return 0.0; }
+  let dims = vec3i(u.dims.xyz);
+  var m = 0u;
+  var t = max(b.x, 0.0);
+  for (var k = 0; k < 2048; k++) {
+    if (t > b.y) { break; }
+    let q = vec3i(floor(toGrid(o + d * t)));
+    if (all(q >= vec3i(0)) && all(q < dims)) { m = max(m, dcnt[u32(q.x) + u32(dims.x) * (u32(q.y) + u32(dims.y) * u32(q.z))]); }
+    t += u.field.w;
+  }
+  return f32(m);
+}
+@fragment fn fsDebug(i: VO) -> @location(0) vec4f {
+  dc = vec4u(0u); dsh = 0u; dpath = 0u; daa = false; dhit = false;
+  let c = trace(i.uv, u.fbox0.w > 0.5);
+  let tot = dc.x + dc.y + dc.z + dc.w;
+  if (dbu.stats == 1u) {
+    atomicAdd(&dbs[0], 1u);
+    if (dhit) { atomicAdd(&dbs[1], 1u); }
+    atomicAdd(&dbs[2], tot);
+    atomicAdd(&dbs[3], dc.x); atomicAdd(&dbs[4], dc.y); atomicAdd(&dbs[5], dc.z); atomicAdd(&dbs[6], dc.w);
+    atomicAdd(&dbs[7], dsh);
+    for (var b = 0u; b < 4u; b++) { if ((dpath & (1u << b)) != 0u) { atomicAdd(&dbs[8u + b], 1u); } }
+    atomicAdd(&dbs[16u + min(tot, 1023u)], 1u);
+    atomicAdd(&dbs[1040u + min(dc.x, 255u)], 1u);
+    atomicAdd(&dbs[1296u + min(dc.y, 255u)], 1u);
+  }
+  let m = dbu.mode;
+  var o = c.rgb;
+  if (m == 1u) { o = clamp(vec3f(f32(dc.y) / 64.0, f32(dc.x) / 32.0, f32(dc.z + dc.w) / 32.0), vec3f(0.0), vec3f(1.0)); }
+  else if (m == 2u) { o = heatRamp(f32(tot) / 128.0); }
+  else if (m == 3u) {
+    let g = 0.3 * dot(c.rgb, vec3f(0.299, 0.587, 0.114));
+    let k = select(0.6, 1.0, (dpath & 8u) != 0u);
+    o = vec3f(g) + k * vec3f(select(0.0, 1.0, (dpath & 1u) != 0u), select(0.0, 1.0, (dpath & 2u) != 0u), select(0.0, 1.0, (dpath & 4u) != 0u));
+  }
+  else if (m == 4u) { o = heatRamp(splatLoad(i.uv) / dbu.scale); }
+  return vec4f(clamp(o, vec3f(0.0), vec3f(1.0)), 1.0);
+}
+`
+const marchWGSL = debug => /* wgsl */`
 struct U {
   cam: vec4f,     // position xyz, w: Round droplets (1 on)
   fwd: vec4f, right: vec4f, up: vec4f,
@@ -245,6 +332,7 @@ struct U {
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var smoothT: texture_3d<f32>;
 @group(0) @binding(5) var gateT: texture_3d<f32>;
+${debug ? DEBUG_WGSL : ''}
 
 struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
@@ -455,6 +543,7 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
       let tx = (select(bmin, bmin + block, inv > vec3f(0.0)) - g) * inv;
       if (d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; h.pkK = k1; }
       d0 = -1.0; d1 = -1.0;
+      ${debug ? 'dSkip();' : ''}
       tPrev = t;
       t += max(min(tx.x, min(tx.y, tx.z)), 0.0) + 0.02;
       continue;
@@ -464,6 +553,7 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
     var dv = v;
     if (drops) { kd = dropAt(g, v); }
     if (kd > 0.0) { dv = mix(v, catmullRom(g), kd); }
+    ${debug ? 'dFine(); if (kd > 0.0) { dpath |= 1u; }' : ''}
     if (dv < d1 && d1 >= d0 && d1 > h.pk) { h.pk = d1; h.pt = t0 + t1s * s; h.pkK = k1; }
     d0 = d1; d1 = dv; t1s = t; k1 = kd;
     if (dv >= iso) {
@@ -472,6 +562,7 @@ fn march(o: vec3f, d: vec3f, t0: f32, t1: f32) -> Hit {
       // in a droplet four halvings, each a cubic (a thirty second of a voxel, under a pixel up close)
       for (var j = 0; j < select(7, 4, kd > 0.0); j++) {
         let m = 0.5 * (a + b);
+        ${debug ? 'dBis();' : ''}
         if (cutK(og + d * m, kd) >= iso) { b = m; } else { a = m; }
       }
       h.ok = true;
@@ -574,6 +665,7 @@ fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
 // The lava at world point p, seen along d at ray distance t (gloss and depth shade by t); wall: shaded
 // flat on the front glass.
 fn lavaAt(p: vec3f, d: vec3f, t: f32, s: Span, wall: bool, front: bool) -> vec3f {
+  ${debug ? 'dsh += 1u;' : ''}
   let gloss = select(1.0, clamp((t - s.t0) / (4.0 * u.field.w) - 0.25, 0.0, 1.0), front);
   let col = shadeLava(p, d, select(vec3f(0.0), s.n0, wall && front), gloss);
   // depth shade: toward the background with depth into the container
@@ -604,6 +696,7 @@ fn lavaAt(p: vec3f, d: vec3f, t: f32, s: Span, wall: bool, front: bool) -> vec3f
 const G_MAX = 1.6;
 fn gradM(g: vec3f, kc: f32) -> vec3f {
   let e = 0.5;
+  ${debug ? 'dc.w += 6u;' : ''}
   return vec3f(cutK(g + vec3f(e, 0.0, 0.0), kc) - cutK(g - vec3f(e, 0.0, 0.0), kc),
     cutK(g + vec3f(0.0, e, 0.0), kc) - cutK(g - vec3f(0.0, e, 0.0), kc),
     cutK(g + vec3f(0.0, 0.0, e), kc) - cutK(g - vec3f(0.0, 0.0, e), kc)) / (2.0 * e);
@@ -616,6 +709,7 @@ fn climb(o: vec3f, d: vec3f, t: f32, v: f32, lo: f32, hi: f32, kc: f32) -> vec2f
   var m = v;
   var st = 0.25 * u.field.w;
   for (var k = 0; k < 3; k++) {
+    ${debug ? 'dc.w += 2u;' : ''}
     let ta = max(tm - st, lo);
     let tb = min(tm + st, hi);
     let a = cutK(toGrid(o + d * ta), kc);
@@ -653,9 +747,11 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
   let iso = u.dims.w;
   let vs = u.field.w;
   var edge = 0.0;
+  ${debug ? 'dhit = h.ok;' : ''}
   if (h.ok) {
     col = lavaAt(o + d * h.t, d, h.t, s, h.wall, front);
     if (aa) {
+      ${debug ? 'dpath |= 2u;' : ''}
       // the chord from the hit: deep enough to cover the pixel for sure (by G_MAX), or out again
       let w = pixelAt(h.t);
       let deep = 0.5 * w * G_MAX;
@@ -665,6 +761,7 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
       var tOut = -1.0;
       for (var k = 0; k < 12; k++) {
         tt += 0.5 * vs;
+        ${debug ? 'dc.w += 1u;' : ''}
         if (tt > t1 || m - iso > deep) { break; }
         let dv = cutK(toGrid(o + d * tt), h.k);
         if (dv > m) { m = dv; tm = tt; }
@@ -678,7 +775,9 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
         if (cov < 1.0) {
           edge = 1.0;
           var behind = back;
+          ${debug ? 'dpath |= 8u; daa = true;' : ''}
           let h2 = march(o, d, tOut, t1);
+          ${debug ? 'daa = false;' : ''}
           if (h2.ok) { behind = lavaAt(o + d * h2.t, d, h2.t, s, false, front); }
           col = mixLin(behind, col, cov);
         }
@@ -689,6 +788,7 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
     // a peak passed before the hit (or on a miss): lava within half a pixel, drawn over by its share
     let w = pixelAt(h.pt);
     if (iso - h.pk < w * G_MAX) {
+      ${debug ? 'dpath |= 4u;' : ''}
       let c = climb(o, d, h.pt, h.pk, t0, select(t1, h.t, h.ok), h.pkK);
       var gr = gradM(toGrid(o + d * c.x), h.pkK);
       gr -= dot(gr, d) * d;
@@ -696,6 +796,7 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
       let out = (iso - c.y) / gl;
       let cov = clamp(0.5 - out / w, 0.0, 1.0);
       if (cov > 0.0) {
+        ${debug ? 'dpath |= 8u;' : ''}
         edge = 1.0;
         // shaded on the surface across from the peak; at the glass (a peak at the ray's start), flat on it
         let wall = front && c.x <= t0 + 0.01 * vs;
@@ -721,6 +822,7 @@ const SS = array<vec2f, 8>(vec2f(1.0, -3.0), vec2f(-1.0, 3.0), vec2f(5.0, 1.0), 
   for (var k = 0; k < 8; k++) { acc += toLin(trace(i.uv + SS[k] / 16.0 * px, false).rgb); }
   return vec4f(pow(acc / 8.0, vec3f(1.0 / 2.2)), 1.0);
 }
+${debug ? DEBUG_FS : ''}
 `
 
 const WG = 64
@@ -795,13 +897,13 @@ fn fxaa(uv: vec2f) -> vec3f {
 
 export function createRenderer (device, format) {
   const mod = (code, label) => { const m = device.createShaderModule({ code, label }); m.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render ${label} ${x.lineNum}:${x.linePos} ${x.message}`) }); return m }
-  const splatPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(SPLAT_WGSL, 'splat'), entryPoint: 'splat' } })
+  const splatPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(splatWGSL(false), 'splat'), entryPoint: 'splat' } })
   const resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(RESOLVE_WGSL, 'resolve'), entryPoint: 'resolve' } })
   const halfPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(HALF_WGSL, 'half'), entryPoint: 'half' } })
   const blurPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(BLUR_WGSL, 'blur'), entryPoint: 'blur' } })
   const coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(COARSE_WGSL, 'coarse'), entryPoint: 'coarsen' } })
   const gatePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(GATE_WGSL, 'gate'), entryPoint: 'dilate' } })
-  const marchModule = mod(MARCH_WGSL, 'march')
+  const marchModule = mod(marchWGSL(false), 'march')
   const marchPipe = device.createRenderPipeline({
     layout: 'auto',
     vertex: { module: marchModule, entryPoint: 'vs' },
@@ -823,6 +925,34 @@ export function createRenderer (device, format) {
   const blurBufs = [0, 1, 2].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
   const viewBuf = device.createBuffer({ size: 18 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   let state = null
+  // Debug view: its pipelines, made the first time a view is chosen (render.js DEBUG_WGSL); the
+  // per field buffers in state.debug, made with them
+  const DEBUG_STATS = 1552 // u32s: 16 sums, then histograms of the steps a pixel (1024), skips (256), fine steps (256)
+  let debugPipes = null
+  function debugPipesOf () {
+    if (debugPipes) return debugPipes
+    const m = mod(marchWGSL(true), 'march debug')
+    debugPipes = {
+      splat: device.createComputePipeline({ layout: 'auto', compute: { module: mod(splatWGSL(true), 'splat debug'), entryPoint: 'splat' } }),
+      march: device.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: 'vs' }, fragment: { module: m, entryPoint: 'fsDebug', targets: [{ format }] }, primitive: { topology: 'triangle-list' } }),
+      dsp: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      dbu: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      stats: device.createBuffer({ size: DEBUG_STATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+    }
+    return debugPipes
+  }
+  function debugOf () {
+    const s = state
+    if (s.debug) return s.debug
+    const P = debugPipesOf()
+    const V = s.rx * s.ry * s.rz
+    const cnt = device.createBuffer({ size: 4 * V, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+    s.owned.push(cnt)
+    const splatBG = device.createBindGroup({ layout: P.splat.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: s.sim.posBuf } }, { binding: 2, resource: { buffer: s.racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: s.sim.densBuf } }, { binding: 5, resource: { buffer: cnt } }, { binding: 6, resource: { buffer: s.sim.buffers.GF } }, { binding: 7, resource: { buffer: P.dsp } }] })
+    const marchWith = shade => device.createBindGroup({ layout: P.march.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: s.fieldTex.createView() }, { binding: 2, resource: s.coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: s.gateTex.createView() }, { binding: 6, resource: { buffer: P.dbu } }, { binding: 7, resource: { buffer: P.stats } }, { binding: 8, resource: { buffer: cnt } }] })
+    s.debug = { cnt, V, splatBG, marchBG: marchWith(s.fieldTex), marchSmoothBG: marchWith(s.smoothTex) }
+    return s.debug
+  }
 
   // The field over box { lo, hi } (sim units), voxel = spacing / detail.
   function attach (sim, spacing, detail, box) {
@@ -853,7 +983,7 @@ export function createRenderer (device, format) {
     const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }, { binding: 5, resource: gateTex.createView() }] })
     const marchBG = marchWith(fieldTex)
     const marchSmoothBG = marchWith(smoothTex)
-    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB] }
+    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, debug: null, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, smoothTex, blurA, blurB] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, 0]))
   }
   // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
@@ -879,13 +1009,19 @@ export function createRenderer (device, format) {
       ...c('heatCold'), ...c('heatCool'), ...c('heatWarm'), ...c('heatHot'), ...c('heatPeak')])
     device.queue.writeBuffer(rpBuf, 0, rp)
   }
-  // prof: profile.js's profiler while it times this frame, else null
+  // prof: profile.js's profiler while it times this frame, else null. o.debug: the Debug view (1 to 5,
+  // 0 off; main.js DEBUG_VIEWS), o.flip: FLIP N RELAX on (the band view's bulk flags)
   function buildField (encoder, o, prof = null) {
     const s = state
     setLook(o)
     encoder.clearBuffer(s.racc)
     const splat = computePhase(encoder, prof, 'draw/splat')
-    splat.run(splatPipe, s.splatBG, 'splat', Math.ceil(s.sim.n / WG))
+    if (o.debug) {
+      const d = debugOf()
+      encoder.clearBuffer(d.cnt)
+      device.queue.writeBuffer(debugPipes.dsp, 0, new Uint32Array([o.debug, 14 * s.sim.nodes, o.flip ? 1 : 0, 0]))
+      splat.run(debugPipes.splat, d.splatBG, 'splat', Math.ceil(s.sim.n / WG))
+    } else splat.run(splatPipe, s.splatBG, 'splat', Math.ceil(s.sim.n / WG))
     splat.end()
     const field = computePhase(encoder, prof, 'draw/field')
     field.run(resolvePipe, s.resolveBG, 'resolve', Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
@@ -936,8 +1072,20 @@ export function createRenderer (device, format) {
       target = low.view
       device.queue.writeBuffer(upBuf, 0, new Float32Array([size.w, size.h, fxaa ? 2 : o.upscale || 0, 0]))
     }
+    // the Debug view (o.debug, 1 to 5): the march's debug pipeline; the band view (5) shades its colour
+    // from the field itself, unblurred, so the classes keep their edges. o.debugStats: this frame's
+    // pixels summed into the stats buffer (readDebug)
+    let pipe = marchPipe
+    let group = s.blur[1] > 0 ? s.marchSmoothBG : s.marchBG
+    if (o.debug && s.debug) {
+      pipe = debugPipes.march
+      group = s.blur[1] > 0 && o.debug !== 5 ? s.debug.marchSmoothBG : s.debug.marchBG
+      if (o.debugStats) encoder.clearBuffer(debugPipes.stats)
+      const b = new ArrayBuffer(16); new Uint32Array(b).set([o.debug, o.debugStats ? 1 : 0]); new Float32Array(b)[2] = o.debugScale || 48
+      device.queue.writeBuffer(debugPipes.dbu, 0, b)
+    }
     const rpass = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', storeOp: 'store', clearValue: bg }], ...passes('march') })
-    rpass.setPipeline(marchPipe); rpass.setBindGroup(0, s.blur[1] > 0 ? s.marchSmoothBG : s.marchBG)
+    rpass.setPipeline(pipe); rpass.setBindGroup(0, group)
     rpass.draw(3)
     rpass.end()
     if (!scaled) return
@@ -965,5 +1113,23 @@ export function createRenderer (device, format) {
     buf.unmap(); buf.destroy()
     return { data: out, rx, ry, rz, origin: s.origin, vox: sm ? 2 * s.vox : s.vox }
   }
-  return { attach, buildField, drawView, readField, get field () { return state && { rx: state.rx, ry: state.ry, rz: state.rz, vox: state.vox } } }
+  // The Debug view's numbers (after a frame drawn with o.debug and o.debugStats): the march's sums and
+  // histograms, and the splat's writes per voxel
+  async function readDebug () {
+    const s = state
+    if (!s.debug) return null
+    const d = s.debug
+    const a = device.createBuffer({ size: DEBUG_STATS * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    const b = device.createBuffer({ size: 4 * d.V, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    const enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(debugPipes.stats, 0, a, 0, DEBUG_STATS * 4)
+    enc.copyBufferToBuffer(d.cnt, 0, b, 0, 4 * d.V)
+    device.queue.submit([enc.finish()])
+    await Promise.all([a.mapAsync(GPUMapMode.READ), b.mapAsync(GPUMapMode.READ)])
+    const stats = new Uint32Array(a.getMappedRange().slice(0))
+    const counts = new Uint32Array(b.getMappedRange().slice(0))
+    a.unmap(); b.unmap(); a.destroy(); b.destroy()
+    return { stats, counts, rx: s.rx, ry: s.ry, rz: s.rz }
+  }
+  return { attach, buildField, drawView, readField, readDebug, get field () { return state && { rx: state.rx, ry: state.ry, rz: state.rz, vox: state.vox } } }
 }

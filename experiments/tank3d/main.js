@@ -139,7 +139,19 @@ const defaults = {
   // dispatch (each dispatch of a lumped pass its own pass) or by pass (today's passes, lumped)
   profile: false,
   profileBy: 'dispatch',
+  // Debug view (render.js DEBUG_WGSL): work counters drawn in place of the lava (off: the plain
+  // pipelines, nothing counted)
+  debug: 'off',
   paused: false
+}
+// The Debug view's choices: the number render.js takes, the panel's name, and the legend
+const DEBUG_VIEWS = {
+  off: [0, 'off', ''],
+  steps: [1, 'march steps', 'March steps a pixel, as colour. Red: fine half voxel steps, full at 64. Green: coarse skips (4 voxel blocks), full at 32. Blue: bisection halvings and Anti-alias\'s steps (its chord, climbs, gradients and second march), full at 32.'],
+  total: [2, 'march total', 'March steps a pixel, every kind summed (skips, fine, bisection, Anti-alias):', 128],
+  paths: [3, 'paths', 'Paths a pixel took. Red: Round droplets\' cubic. Green: Anti-alias\'s chord (every hit). Blue: Anti-alias\'s peak (a ray that passed near lava). Bright: an edge blended there. Grey: the lava\'s brightness.'],
+  splat: [4, 'splat load', 'The splat\'s most writes into one voxel along the ray (particles whose kernel reaches it; each write is four atomics):', 48],
+  band: [5, 'band and bulk', 'The sim\'s classes as the lava\'s colour, shaded from the unblurred field. Red: band (relaxed). Blue: bulk (moved by the grid, FLIP N RELAX only). Green: merged (Merge). Relax: all band.']
 }
 
 export async function start () {
@@ -398,6 +410,26 @@ export async function start () {
     toggle('Profile', 'profile', () => { showMode(); showProfile() }, 'GPU time for every pass by name (WebGPU timestamps), the sim per step and the draw per frame, and the CPU side\'s encode and submit, mean, median and least over 120 frames (?profile=1; also window.tank3d.profile()). Off, nothing is timed but one frame in four, by pass, for Auto quality'))
   panel.append(autoRow)
   select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
+  select('Debug view', 'debug', Object.entries(DEBUG_VIEWS).map(([k, v]) => [k, v[1]]), () => showDebug())
+  controls.debug.row.title = 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat or band): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles. Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()'
+  const legend = document.createElement('div')
+  Object.assign(legend.style, { position: 'fixed', right: '12px', bottom: '12px', maxWidth: 'min(420px, calc(100vw - 24px))', font: '11px ui-monospace, monospace', color: 'rgba(236, 236, 236, 0.9)', background: 'rgba(0, 0, 0, 0.6)', padding: '6px 8px', borderRadius: '6px', pointerEvents: 'none', display: 'none', whiteSpace: 'normal' })
+  document.body.append(legend)
+  function showDebug () {
+    const v = DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off
+    legend.style.display = v[0] ? '' : 'none'
+    if (!v[0]) return
+    legend.textContent = 'Debug view: ' + v[2]
+    if (v[3]) {
+      const bar = document.createElement('div')
+      Object.assign(bar.style, { height: '8px', margin: '4px 0 2px', background: 'linear-gradient(90deg, #000, #1a33ff, #00e6ff, #fff21a, #ff260d, #fff)' })
+      const ticks = document.createElement('div')
+      Object.assign(ticks.style, { display: 'flex', justifyContent: 'space-between' })
+      for (let k = 0; k <= 5; k++) { const t = document.createElement('span'); t.textContent = String(Math.round(v[3] * k / 5)) + (k === 5 ? '+' : ''); ticks.append(t) }
+      legend.append(bar, ticks)
+    }
+  }
+  showDebug()
   controls.profileBy.row.title = 'Profile by dispatch: each dispatch of a lumped pass (the relax pass holds the neighbour list, two densities, two relaxes, two copies) begun as its own pass, so each has a time; by pass: the passes as they are, lumped (?profileBy=pass)'
   const autoLine = document.createElement('div')
   autoLine.className = 'count'
@@ -475,9 +507,10 @@ export async function start () {
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
-  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
+  const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip' })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
-  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops })
+  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
   let last = performance.now()
   let frame = 0
   let running = true
@@ -1036,8 +1069,94 @@ export async function start () {
     return c2.toDataURL(type, quality)
   }
 
+  // The Debug view's numbers for one frame drawn now (the loop held for it): the march's steps a pixel
+  // (mean and percentiles, by kind), the share of pixels that hit lava and that took each path; the
+  // splat's writes (a particle, a voxel) and where they land; the field's voxels and 4 voxel blocks as
+  // empty, near the surface or solid inside. view: the Debug view to draw with (its counters are the
+  // same whichever is drawn; default steps)
+  async function debugStats ({ view = 'steps' } = {}) {
+    const keep = running
+    running = false
+    await device.queue.onSubmittedWorkDone()
+    const w = canvas.width; const h = canvas.height
+    const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
+    const mode = DEBUG_VIEWS[view][0] || 1
+    const enc = device.createCommandEncoder()
+    renderer.buildField(enc, { ...fieldLook(), debug: mode })
+    renderer.drawView(enc, tex.createView(), camera(), { ...viewOpts(), debug: mode, debugStats: true }, geo, null, screenSize())
+    device.queue.submit([enc.finish()])
+    await device.queue.onSubmittedWorkDone()
+    tex.destroy()
+    const r = await renderer.readDebug()
+    const fld = await renderer.readField()
+    if (keep) { running = true; last = performance.now(); nextFrame() }
+    const st = r.stats
+    const px = st[0]
+    const pct = (off, len, q) => { let acc = 0; for (let k = 0; k < len; k++) { acc += st[off + k]; if (acc >= q * px) return k } return len - 1 }
+    const per = v => +(v / px).toFixed(2)
+    const march = {
+      pixels: px, hitShare: +(st[1] / px).toFixed(3),
+      stepsMean: per(st[2]), stepsP50: pct(16, 1024, 0.5), stepsP95: pct(16, 1024, 0.95), stepsP99: pct(16, 1024, 0.99),
+      skipsMean: per(st[3]), skipsP95: pct(1040, 256, 0.95), fineMean: per(st[4]), fineP95: pct(1296, 256, 0.95), bisectMean: per(st[5]), aaMean: per(st[6]), shadesMean: per(st[7]),
+      cubicShare: +(st[8] / px).toFixed(4), chordShare: +(st[9] / px).toFixed(4), peakShare: +(st[10] / px).toFixed(4), edgeShare: +(st[11] / px).toFixed(4)
+    }
+    // the field: a voxel's 3 by 3 by 3 min and max against the iso, and its depth inside (6 neighbour erosions survived, to 8)
+    const { rx, ry, rz } = r
+    const N = rx * ry * rz
+    const iso = opts.iso
+    const d = fld.data
+    const sep = (src, op) => {
+      let a = src
+      for (const [stride, len] of [[1, rx], [rx, ry], [rx * ry, rz]]) {
+        const b = new Float32Array(N)
+        for (let i = 0; i < N; i++) { const c = Math.floor(i / stride) % len; let v = a[i]; if (c > 0) v = op(v, a[i - stride]); if (c < len - 1) v = op(v, a[i + stride]); b[i] = v }
+        a = b
+      }
+      return a
+    }
+    const mn = sep(d, Math.min); const mx = sep(d, Math.max)
+    let empty = 0; let solid = 0; let zero = 0
+    for (let i = 0; i < N; i++) { if (r.counts[i] === 0) zero++; if (mx[i] < iso) empty++; else if (mn[i] >= iso) solid++ }
+    const depth = new Uint8Array(N)
+    for (let i = 0; i < N; i++) depth[i] = d[i] >= iso ? 1 : 0
+    for (let k = 1; k < 8; k++) {
+      const nxt = depth.slice()
+      for (let i = 0; i < N; i++) {
+        if (depth[i] < k) continue
+        const x = i % rx; const y = Math.floor(i / rx) % ry; const z = Math.floor(i / (rx * ry))
+        const ok = x > 0 && x < rx - 1 && y > 0 && y < ry - 1 && z > 0 && z < rz - 1 && depth[i - 1] >= k && depth[i + 1] >= k && depth[i - rx] >= k && depth[i + rx] >= k && depth[i - rx * ry] >= k && depth[i + rx * ry] >= k
+        if (ok) nxt[i] = k + 1
+      }
+      depth.set(nxt)
+    }
+    let writes = 0; let touched = 0; const byDepth = new Array(9).fill(0); const perVoxel = []
+    for (let i = 0; i < N; i++) { const c = r.counts[i]; if (!c) continue; writes += c; touched++; byDepth[depth[i]] += c; perVoxel.push(c) }
+    perVoxel.sort((a, b) => a - b)
+    const deeper = k => +(byDepth.slice(k).reduce((a, b) => a + b, 0) / writes).toFixed(3)
+    // 4 voxel blocks as the march's skip sees them (the coarse max over the block and one voxel round)
+    const cx = Math.ceil(rx / 4); const cy = Math.ceil(ry / 4); const cz = Math.ceil(rz / 4)
+    let bEmpty = 0; let bSolid = 0
+    for (let bz = 0; bz < cz; bz++) for (let by = 0; by < cy; by++) for (let bx = 0; bx < cx; bx++) {
+      let m = 0; let lo = Infinity
+      for (let z = bz * 4 - 1; z <= bz * 4 + 4; z++) for (let y = by * 4 - 1; y <= by * 4 + 4; y++) for (let x = bx * 4 - 1; x <= bx * 4 + 4; x++) {
+        const v = d[Math.min(rx - 1, Math.max(0, x)) + rx * (Math.min(ry - 1, Math.max(0, y)) + ry * Math.min(rz - 1, Math.max(0, z)))]
+        if (v > m) m = v; if (v < lo) lo = v
+      }
+      if (m < iso - 0.1) bEmpty++; else if (lo >= iso) bSolid++
+    }
+    const B = cx * cy * cz
+    const share = v => +(v / N).toFixed(3)
+    return {
+      px: `${w}x${h}`, resolution: opts.resolution, sim: opts.sim, particles: sim.n, field: `${rx}x${ry}x${rz}`, march,
+      splat: { writesPerParticle: +(writes / sim.n).toFixed(1), atomicsPerParticle: +(4 * writes / sim.n).toFixed(1), voxelsTouched: share(touched), particlesPerVoxelMean: +(writes / touched).toFixed(1), particlesPerVoxelP95: perVoxel[Math.floor(0.95 * perVoxel.length)], writesInsideBy: { 1: deeper(1), 2: deeper(2), 3: deeper(3), 4: deeper(4), 6: deeper(6), 8: deeper(8) } },
+      voxels: { empty: share(empty), nearSurface: share(N - empty - solid), solid: share(solid), unwritten: share(zero) },
+      blocks: { count: B, skipped: +(bEmpty / B).toFixed(3), solid: +(bSolid / B).toFixed(3), surface: +((B - bEmpty - bSolid) / B).toFixed(3) }
+    }
+  }
+
   window.tank3d = {
     advance,
+    debugStats,
     capture,
     trial,
     piecesOf,
@@ -1054,6 +1173,7 @@ export async function start () {
       if ('detail' in changes && !rebuildAfter) attachField()
       for (const k of Object.keys(changes)) if (controls[k]) controls[k].set()
       if (changes.theme) applyBg()
+      if ('debug' in changes) showDebug()
       if ('peek' in changes) { if (opts.peek) framePeek(); attachField() }
       if (rebuildAfter) rebuild()
       showMode()
