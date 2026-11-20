@@ -12,6 +12,24 @@
 // background with its depth into the container, so the back reads as back; 0 is off.
 //
 // Peek marches the whole field (the pots too) and draws the container's edges faintly.
+//
+// Smooth and Blend, the 2D lamp's (src/render/glRenderer.js), a separable Gaussian blur of the field
+// (sigma half the radius, as in 2D), three 1D passes (x, y, z). Robert: "the only thing left is this
+// rough surface. you can see the particles and their movement too pronounced, could we apply some
+// smoothing ad the edges like we did in 2d?" Here the blurred field is the one the surface is shaded
+// from (its normal, colour and occlusion), not the one the march cuts: the shape is the tent's field
+// as before. Blurring the cut field, as 2D does, was tried first: at Smooth 2 spacings it hid 21 of 81
+// small pieces after a slice (pieces of 5 to 19 particles peaked at 0.28 to 0.51 against the iso of 0.5;
+// the droplet beads only lift pieces under about nine), while the visible crinkle is almost all in the
+// shading (without specular and rim the front view's high pass fell from 5.0 to 0.9). Shaded from the
+// blurred field the silhouettes, the droplets and the sizes are exactly the field's, and the high pass
+// on the lava falls by about a quarter at Smooth 3 (pool 3.24 to 2.30, mound 4.64 to 3.49).
+// Smooth is the density's radius in particle spacings; Blend the heat colour's, never under Smooth's
+// (Robert, in 2D: "Inside a big smooth like 20 or 24 looks really good, but it makes the edges too fuzzy
+// instead of crisp"); the colour is averaged weighted by the density, so it never bleeds outside the
+// lava. The blur runs at half resolution (the field averaged 2 by 2 by 2 first): at full resolution it
+// cost 4 to 5 ms at Smooth 3, at half 0.6 to 0.9 (1.1 to 1.4 at Smooth 3, Blend 4), and a field blurred
+// that wide has nothing finer than half resolution to lose. MAX_BLUR bounds the loop, in half resolution voxels.
 
 const SPLAT_WGSL = /* wgsl */`
 struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
@@ -105,6 +123,65 @@ const WR = 1024.0;
   textureStore(field, id, s / (64.0 * WR * R.k.y));
 }
 `
+const MAX_BLUR = 12
+// The field averaged 2 by 2 by 2 into the half resolution grid the blur runs on.
+const HALF_WGSL = /* wgsl */`
+@group(0) @binding(0) var src: texture_3d<f32>;
+@group(0) @binding(1) var dst: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4) fn half(@builtin(global_invocation_id) id: vec3u) {
+  let hd = vec3i(textureDimensions(dst));
+  let p = vec3i(id);
+  if (any(p >= hd)) { return; }
+  let fd = vec3i(textureDimensions(src));
+  var t = vec4f(0.0);
+  for (var k = 0; k < 8; k++) {
+    let q = 2 * p + vec3i(k & 1, (k >> 1) & 1, k >> 2);
+    if (all(q < fd)) { t += textureLoad(src, q, 0); }
+  }
+  textureStore(dst, p, t / 8.0);
+}
+`
+const BLUR_WGSL = /* wgsl */`
+struct BP { axis: u32, rS: f32, rC: f32, pad: f32 }
+@group(0) @binding(0) var<uniform> B: BP;
+@group(0) @binding(1) var src: texture_3d<f32>;
+@group(0) @binding(2) var dst: texture_storage_3d<rgba16float, write>;
+// x: the density, blurred by Smooth (rS, in half resolution voxels); yzw: the colour times the
+// density, the colour averaged by Blend (rC, at least rS) weighted by the density, then times the new
+// density again, so the march's yzw / x is still the colour.
+@compute @workgroup_size(4, 4, 4) fn blur(@builtin(global_invocation_id) id: vec3u) {
+  let dims = vec3i(textureDimensions(dst));
+  let p = vec3i(id);
+  if (any(p >= dims)) { return; }
+  var ax = vec3i(0);
+  ax[B.axis] = 1;
+  let sS = max(0.5, B.rS * 0.5);
+  let sC = max(0.5, B.rC * 0.5);
+  let c0 = textureLoad(src, p, 0);
+  var ds = c0.x;
+  var ts = 1.0;
+  var num = c0.yzw;
+  var den = c0.x;
+  let n = min(i32(B.rC), ${MAX_BLUR});
+  for (var j = 1; j <= n; j++) {
+    let fj = f32(j);
+    let wS = select(0.0, exp(-fj * fj / (2.0 * sS * sS)), fj <= B.rS);
+    let wC = exp(-fj * fj / (2.0 * sC * sC));
+    ts += 2.0 * wS;
+    for (var k = -1; k <= 1; k += 2) {
+      let q = p + ax * (j * k);
+      if (any(q < vec3i(0)) || any(q >= dims)) { continue; }
+      let v = textureLoad(src, q, 0);
+      ds += wS * v.x;
+      num += wC * v.yzw;
+      den += wC * v.x;
+    }
+  }
+  let x = ds / ts;
+  let col = select(vec3f(0.0), num / den, den > 1e-6);
+  textureStore(dst, p, vec4f(x, col * x));
+}
+`
 const COARSE_WGSL = /* wgsl */`
 @group(0) @binding(0) var fieldT: texture_3d<f32>;
 @group(0) @binding(1) var coarse: texture_storage_3d<rgba16float, write>;
@@ -141,6 +218,7 @@ struct U {
 @group(0) @binding(1) var fieldT: texture_3d<f32>;
 @group(0) @binding(2) var coarseT: texture_3d<f32>;
 @group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var smoothT: texture_3d<f32>;
 
 struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
@@ -154,6 +232,13 @@ struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 fn toGrid(w: vec3f) -> vec3f { return (w - u.field.xyz) / u.field.w; }
 fn samp4(g: vec3f) -> vec4f { return textureSampleLevel(fieldT, samp, g / u.dims.xyz, 0.0); }
 fn dens(g: vec3f) -> f32 { return samp4(g).x; }
+// the field blurred by Smooth (density) and Blend (colour), for the shading; the field itself when both are 0
+// (at half resolution: its voxel k is the field's 2k and 2k + 1, centred on the field's 2k + 1)
+fn sHalf() -> bool { return f32(textureDimensions(smoothT).x) < u.dims.x; }
+fn toS(g: vec3f) -> vec3f { return select(g, g * 0.5, sHalf()); }
+fn sampSv(gs: vec3f) -> vec4f { return textureSampleLevel(smoothT, samp, gs / vec3f(textureDimensions(smoothT)), 0.0); }
+fn sampS(g: vec3f) -> vec4f { return sampSv(toS(g)); }
+fn densS(g: vec3f) -> f32 { return sampS(g).x; }
 
 struct Span { t0: f32, t1: f32, n0: vec3f, n1: vec3f, k0: i32, k1: i32, ok: bool }
 // The tank: the six planes, a convex solid.
@@ -286,14 +371,14 @@ fn toDisplay(c: vec3f) -> vec3f { return pow(clamp(c, vec3f(0.0), vec3f(1.0)), v
 // period was 19, 13 and 11 px at Detail coarse, medium and fine (the voxel's 1.5 : 1 : 0.75) and 13 px
 // at Blob size 1.4, 1.7 and 2.2 alike, so not the particles. Differences 3 voxels apart as well
 // ("wide") kept them (autocorrelation 0.25 against 0.35); the gradient of the cubic B-spline through
-// the same voxels is smooth across the faces and took them out (0.07, high pass 2.4 to 0.6). Smooth
-// off is the central differences, as before; the march, and so the silhouettes, are the same.
+// the same voxels is smooth across the faces and took them out (0.07, high pass 2.4 to 0.6). Normals
+// central (the select was called Smooth then; ?smooth=0 still) is the central differences, as before; the march, and so the silhouettes, are the same.
 fn central(g: vec3f) -> vec3f {
   let e = 1.5;
   return vec3f(
-    dens(g + vec3f(e, 0.0, 0.0)) - dens(g - vec3f(e, 0.0, 0.0)),
-    dens(g + vec3f(0.0, e, 0.0)) - dens(g - vec3f(0.0, e, 0.0)),
-    dens(g + vec3f(0.0, 0.0, e)) - dens(g - vec3f(0.0, 0.0, e)));
+    densS(g + vec3f(e, 0.0, 0.0)) - densS(g - vec3f(e, 0.0, 0.0)),
+    densS(g + vec3f(0.0, e, 0.0)) - densS(g - vec3f(0.0, e, 0.0)),
+    densS(g + vec3f(0.0, 0.0, e)) - densS(g - vec3f(0.0, 0.0, e)));
 }
 // The cubic B-spline over the voxels along one axis as two trilinear taps (Sigg and Hadwiger, GPU
 // Gems 2, 20): the taps' weights in xy, their places in zw. bsD is its derivative's, the same way.
@@ -319,16 +404,17 @@ fn bsD(x: f32) -> vec4f {
   let d3 = 0.5 * f * f;
   return vec4f(d0 + d1, d2 + d3, i - 0.5 + d1 / (d0 + d1), i + 1.5 + d3 / (d2 + d3));
 }
-fn cubicGrad(g: vec3f) -> vec3f {
+fn cubicGrad(g0: vec3f) -> vec3f {
+  let g = toS(g0);
   let wx = bsW(g.x); let wy = bsW(g.y); let wz = bsW(g.z);
   let dx = bsD(g.x); let dy = bsD(g.y); let dz = bsD(g.z);
   var r = vec3f(0.0);
   for (var c = 0; c < 2; c++) {
     for (var b = 0; b < 2; b++) {
       for (var a = 0; a < 2; a++) {
-        r.x += dx[a] * wy[b] * wz[c] * dens(vec3f(dx[2 + a], wy[2 + b], wz[2 + c]));
-        r.y += wx[a] * dy[b] * wz[c] * dens(vec3f(wx[2 + a], dy[2 + b], wz[2 + c]));
-        r.z += wx[a] * wy[b] * dz[c] * dens(vec3f(wx[2 + a], wy[2 + b], dz[2 + c]));
+        r.x += dx[a] * wy[b] * wz[c] * sampSv(vec3f(dx[2 + a], wy[2 + b], wz[2 + c])).x;
+        r.y += wx[a] * dy[b] * wz[c] * sampSv(vec3f(wx[2 + a], dy[2 + b], wz[2 + c])).x;
+        r.z += wx[a] * wy[b] * dz[c] * sampSv(vec3f(wx[2 + a], wy[2 + b], dz[2 + c])).x;
       }
     }
   }
@@ -342,13 +428,13 @@ fn shadeLava(p: vec3f, d: vec3f, wallN: vec3f, gloss: f32) -> vec3f {
   let onGlass = dot(wallN, wallN) > 0.5;
   if (onGlass) { n = normalize(wallN * 2.0 + n * 0.35); }
   let v = -d;
-  let f = samp4(g - n * 0.75);
+  let f = sampS(g - n * 0.75);
   let base = toLinear(clamp(f.yzw / max(f.x, 1e-4), vec3f(0.0), vec3f(1.0)));
   let L = normalize(-u.fwd.xyz * 0.75 + u.up.xyz * 0.55 - u.right.xyz * 0.35);
   let diff = clamp((dot(n, L) + 0.35) / 1.35, 0.0, 1.0);
   let light = mix(1.0 - u.look.z, 1.0, diff) / mix(1.0 - u.look.z, 1.0, 0.93);
   var c = base * light;
-  let ao = clamp(1.0 - 0.35 * max(dens(g + n * 2.5) - 0.15, 0.0), 0.7, 1.0);
+  let ao = clamp(1.0 - 0.35 * max(densS(g + n * 2.5) - 0.15, 0.0), 0.7, 1.0);
   c *= ao;
   let hv = normalize(L + v);
   // on the glass, and where the lava leaves it, no highlight or rim: the flattened normal wavers with
@@ -401,6 +487,8 @@ export function createRenderer (device, format) {
   const mod = (code, label) => { const m = device.createShaderModule({ code, label }); m.getCompilationInfo().then(info => { for (const x of info.messages) if (x.type === 'error') console.error(`render ${label} ${x.lineNum}:${x.linePos} ${x.message}`) }); return m }
   const splatPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(SPLAT_WGSL, 'splat'), entryPoint: 'splat' } })
   const resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(RESOLVE_WGSL, 'resolve'), entryPoint: 'resolve' } })
+  const halfPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(HALF_WGSL, 'half'), entryPoint: 'half' } })
+  const blurPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(BLUR_WGSL, 'blur'), entryPoint: 'blur' } })
   const coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(COARSE_WGSL, 'coarse'), entryPoint: 'coarsen' } })
   const marchModule = mod(MARCH_WGSL, 'march')
   const marchPipe = device.createRenderPipeline({
@@ -412,6 +500,7 @@ export function createRenderer (device, format) {
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' })
   const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  const blurBufs = [0, 1, 2].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
   const viewBuf = device.createBuffer({ size: 18 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   let state = null
 
@@ -425,24 +514,40 @@ export function createRenderer (device, format) {
     const [rx, ry, rz] = dims
     const V = rx * ry * rz
     const racc = device.createBuffer({ size: 16 * V, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
-    const fieldTex = device.createTexture({ dimension: '3d', size: [rx, ry, rz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
+    const fieldTex = device.createTexture({ dimension: '3d', size: [rx, ry, rz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC })
+    // the blur, at half resolution: the field halved into b, x pass into a, y into b, z into the smoothed field
+    const hd = [rx, ry, rz].map(d => Math.ceil(d / 2))
+    const halfTex = () => device.createTexture({ dimension: '3d', size: hd, format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC })
+    const smoothTex = halfTex()
+    const blurA = halfTex()
+    const blurB = halfTex()
     const cx = Math.ceil(rx / 4); const cy = Math.ceil(ry / 4); const cz = Math.ceil(rz / 4)
     const coarseTex = device.createTexture({ dimension: '3d', size: [cx, cy, cz], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
     const splatBG = device.createBindGroup({ layout: splatPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: sim.posBuf } }, { binding: 2, resource: { buffer: racc } }, { binding: 3, resource: { buffer: prevBuf } }, { binding: 4, resource: { buffer: sim.densBuf } }] })
     const resolveBG = device.createBindGroup({ layout: resolvePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: rpBuf } }, { binding: 1, resource: { buffer: racc } }, { binding: 2, resource: fieldTex.createView() }] })
+    const halfBG = device.createBindGroup({ layout: halfPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: blurB.createView() }] })
+    const blurBG = [[blurB, blurA], [blurA, blurB], [blurB, smoothTex]].map(([a, b], k) => device.createBindGroup({ layout: blurPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: blurBufs[k] } }, { binding: 1, resource: a.createView() }, { binding: 2, resource: b.createView() }] }))
     const coarseBG = device.createBindGroup({ layout: coarsePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: fieldTex.createView() }, { binding: 1, resource: coarseTex.createView() }] })
-    const marchBG = device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }] })
-    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, coarseBG, marchBG, owned: [racc, fieldTex, coarseTex] }
+    const marchWith = shade => device.createBindGroup({ layout: marchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewBuf } }, { binding: 1, resource: fieldTex.createView() }, { binding: 2, resource: coarseTex.createView() }, { binding: 3, resource: sampler }, { binding: 4, resource: shade.createView() }] })
+    const marchBG = marchWith(fieldTex)
+    const marchSmoothBG = marchWith(smoothTex)
+    state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, marchBG, marchSmoothBG, fieldTex, smoothTex, blur: [0, 0], owned: [racc, fieldTex, coarseTex, smoothTex, blurA, blurB] }
     device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, 0, 0]))
   }
-  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none)
+  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none),
+  // smooth and blend (the blurs' radii, in spacings; 0 none)
   function setLook (o) {
     const s = state
     const h = Math.max(1.2, o.blob * s.spacing / s.vox)
     const norm = (s.vox / s.spacing) ** 3 * kernelVolume(h)
+    // the blurs' radii in the half resolution grid's voxels
+    const rS = Math.min(MAX_BLUR, (o.smooth || 0) * s.spacing / s.vox / 2)
+    const rC = Math.min(MAX_BLUR, Math.max(rS, (o.blend || 0) * s.spacing / s.vox / 2))
+    s.blur = [rS, rC]
     // a lone particle's field at the bead's radius, after the tent blur: the weight that lifts it to the iso
     const lone = x => { let t = 0; for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) { const q = ((x + a) ** 2 + b * b + c * c) / (h * h); if (q < 1) t += (2 - Math.abs(a)) * (2 - Math.abs(b)) * (2 - Math.abs(c)) * (1 - q) ** 3 } return t / 64 / norm }
     const bead = o.beads > 0 ? Math.max(1, o.iso / lone(0.5 * o.beads * s.spacing / s.vox)) : 1
+    for (let k = 0; k < 3; k++) { const b = new ArrayBuffer(16); new Uint32Array(b)[0] = k; new Float32Array(b).set([rS, rC], 1); device.queue.writeBuffer(blurBufs[k], 0, b) }
     const rp = new ArrayBuffer(144)
     new Uint32Array(rp, 0, 4).set([s.rx, s.ry, s.rz, s.sim.n])
     const f = new Float32Array(rp, 16)
@@ -465,6 +570,13 @@ export function createRenderer (device, format) {
     pass.dispatchWorkgroups(Math.ceil(s.rx / 4), Math.ceil(s.ry / 4), Math.ceil(s.rz / 4))
     pass.setPipeline(coarsePipe); pass.setBindGroup(0, s.coarseBG)
     pass.dispatchWorkgroups(Math.ceil(s.cx / 4), Math.ceil(s.cy / 4), Math.ceil(s.cz / 4))
+    if (s.blur[1] > 0) {
+      const [hx, hy, hz] = s.hd.map(d => Math.ceil(d / 4))
+      pass.setPipeline(halfPipe); pass.setBindGroup(0, s.halfBG)
+      pass.dispatchWorkgroups(hx, hy, hz)
+      pass.setPipeline(blurPipe)
+      for (const bg of s.blurBG) { pass.setBindGroup(0, bg); pass.dispatchWorkgroups(hx, hy, hz) }
+    }
     pass.end()
   }
   // c: { pos, fwd, right, up, tanHalf, aspect }; o: iso, bg {r, g, b}, wall, spec, rim, diffuse,
@@ -483,9 +595,28 @@ export function createRenderer (device, format) {
     device.queue.writeBuffer(viewBuf, 0, uf)
     const bg = [o.bg.r / 255, o.bg.g / 255, o.bg.b / 255, 1]
     const rpass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: bg }], ...passes('march') })
-    rpass.setPipeline(marchPipe); rpass.setBindGroup(0, s.marchBG)
+    rpass.setPipeline(marchPipe); rpass.setBindGroup(0, s.blur[1] > 0 ? s.marchSmoothBG : s.marchBG)
     rpass.draw(3)
     rpass.end()
   }
-  return { attach, buildField, drawView, get field () { return state && { rx: state.rx, ry: state.ry, rz: state.rz, vox: state.vox } } }
+  // The field's density (x) as floats, for measuring (sizes and peaks against the iso); smoothed: the
+  // shading's field.
+  async function readField (smoothed = false) {
+    const s = state
+    const sm = smoothed && s.blur[1] > 0
+    const [rx, ry, rz] = sm ? s.hd : [s.rx, s.ry, s.rz]
+    const bpr = Math.ceil(rx * 8 / 256) * 256
+    const buf = device.createBuffer({ size: bpr * ry * rz, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    const enc = device.createCommandEncoder()
+    enc.copyTextureToBuffer({ texture: sm ? s.smoothTex : s.fieldTex }, { buffer: buf, bytesPerRow: bpr, rowsPerImage: ry }, [rx, ry, rz])
+    device.queue.submit([enc.finish()])
+    await buf.mapAsync(GPUMapMode.READ)
+    const h = new Uint16Array(buf.getMappedRange())
+    const out = new Float32Array(rx * ry * rz)
+    const half = v => { const e = (v >> 10) & 31; const m = v & 1023; const sg = v >> 15 ? -1 : 1; return e === 0 ? sg * m * 2 ** -24 : e === 31 ? NaN : sg * (1 + m / 1024) * 2 ** (e - 15) }
+    for (let z = 0; z < rz; z++) for (let y = 0; y < ry; y++) for (let x = 0; x < rx; x++) out[x + rx * (y + ry * z)] = half(h[(z * ry + y) * bpr / 2 + x * 4])
+    buf.unmap(); buf.destroy()
+    return { data: out, rx, ry, rz, origin: s.origin, vox: sm ? 2 * s.vox : s.vox }
+  }
+  return { attach, buildField, drawView, readField, get field () { return state && { rx: state.rx, ry: state.ry, rz: state.rz, vox: state.vox } } }
 }

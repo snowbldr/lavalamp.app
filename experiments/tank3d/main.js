@@ -72,7 +72,13 @@ const defaults = {
   iso: 0.5,
   detail: 1.5,
   beads: 1, // droplets drawn as beads however small (render.js DROP); 0: under four or five particles they vanished
-  smooth: 1, // the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
+  smooth: 1, // Normals in the panel: the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
+  // The 2D lamp's Smooth and Blend (render.js BLUR_WGSL), radii in particle spacings: the field the
+  // surface is shaded from, blurred (the density for the normal, the heat colour wider); the shape is
+  // not blurred. 3: the crinkle's high pass down about a quarter for about a millisecond (4: a third);
+  // Blend 4: at 8 a hot column's red and the pool's purple ran together into a muddy pink
+  blur: 3,
+  blend: 4,
   spec: 0.18,
   rim: 0.25,
   diffuse: 0.4,
@@ -333,7 +339,9 @@ export async function start () {
   slider('Depth shade', 'depthShade', 0, 0.6, 0.01)
   slider('Diffuse', 'diffuse', 0, 1, 0.01)
   select('Detail', 'detail', [[1, 'coarse'], [1.5, 'medium'], [2, 'fine']], attachField)
-  select('Smooth', 'smooth', [[0, 'off'], [1, 'cubic']])
+  select('Normals', 'smooth', [[0, 'central'], [1, 'cubic']])
+  slider('Smooth', 'blur', 0, 8, 0.1, null, 'The field the surface is shaded from, blurred: radius in particle spacings, so the particles\' bumps no longer show in the light (the 2D lamp\'s Smooth); the shape is not blurred; 0 none')
+  slider('Blend', 'blend', 0, 12, 0.1, null, 'The heat colour blurred, radius in particle spacings, never less than Smooth (the 2D lamp\'s Blend)')
   slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more; 0: under four or five particles nothing is drawn')
   heading('Lava')
   slider('Heat', 'heat', 0, 4, 0.05)
@@ -383,7 +391,7 @@ export async function start () {
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
-  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads })
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const viewOpts = () => ({ iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
   let last = performance.now()
   let frame = 0
@@ -708,7 +716,7 @@ export async function start () {
     capture,
     trial,
     piecesOf,
-    opts, defaults, timing, hidden, benchPasses, orbitCam, camera,
+    opts, defaults, timing, hidden, benchPasses, orbitCam, camera, renderer,
     get sim () { return sim },
     get geo () { return geo },
     set (changes, rebuildAfter = true) { Object.assign(opts, changes); for (const k of Object.keys(changes)) if (controls[k]) controls[k].set(); if (changes.theme) applyBg(); if ('peek' in changes) { if (opts.peek) framePeek(); attachField() } if (rebuildAfter) rebuild(); showMode() },
