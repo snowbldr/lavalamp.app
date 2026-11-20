@@ -128,6 +128,13 @@ const defaults = {
   mergeRatio: HYBRID_DEFAULTS.ratio,
   mergeDepth: HYBRID_DEFAULTS.mergeDepth,
   mergeHeat: HYBRID_DEFAULTS.mergeHeat, // the most a merging particle's temperature may differ from its group's first, of gravity
+  // the band's walks (sim.js, the fast grid only): the first density summed in the list's build
+  // (Fused), the kick and viscosity in one walk (One walk), the list's reach in kernel radii (List
+  // reach, was 1.05), the relaxation's iterations a step (Band iterations)
+  walkFuse: HYBRID_DEFAULTS.walkFuse,
+  walkKV: HYBRID_DEFAULTS.walkKV,
+  skin: HYBRID_DEFAULTS.skin,
+  bandIters: HYBRID_DEFAULTS.bandIters,
   // Profile (profile.js): GPU time for every pass by name, and the CPU's encode and submit; by
   // dispatch (each dispatch of a lumped pass its own pass) or by pass (today's passes, lumped)
   profile: false,
@@ -420,12 +427,21 @@ export async function start () {
   select('Ratio', 'mergeRatio', [[2, '2 to 1'], [4, '4 to 1'], [8, '8 to 1']], null)
   slider('Merge depth', 'mergeDepth', 0, 4, 1, null, 'Merge: particles merge this many cells and two more from the surface band, and split back at this many; deeper keeps more of the lava full size')
   slider('Merge heat', 'mergeHeat', 0, 0.5, 0.01, null, 'Merge: only lava this close in temperature (of gravity, the temperature that floats) merges, so a hot thread rising through the pool keeps its lift')
+  const walkRow = document.createElement('div')
+  walkRow.className = 'modes'
+  walkRow.append(
+    toggle('Fused', 'walkFuse', null, 'The band\'s first density summed while its neighbour list is built: one walk fewer a step, the same sums (?walkFuse=0 off)'),
+    toggle('One walk', 'walkKV', null, 'The band\'s kick and viscosity in one walk, one fewer a step; the viscosity then sees the velocities from before the kick, not after, so the lava moves a little differently (?walkKV=1 on)'))
+  panel.append(walkRow)
+  controls.walks = { row: walkRow, set () {} }
+  slider('List reach', 'skin', 1, 1.1, 0.01, null, 'The band\'s neighbour list holds neighbours within this many kernel radii (?skin=); 1 (was 1.05): about 13% shorter lists and walks, and a pair that comes within reach during a step\'s relaxation is missed until the next, where its push is near nothing')
+  slider('Band iterations', 'bandIters', 1, 2, 1, null, 'The band\'s density relaxation passes a step (?bandIters=1); 2 is Relax\'s, 1 skips a density and a relax walk: faster, the surface softer')
   const help = document.querySelector('#help')
   function showMode () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
-    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
+    for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat', 'walks', 'skin', 'bandIters']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
     for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
     for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
     controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
@@ -458,7 +474,7 @@ export async function start () {
 
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat } })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops })
@@ -776,7 +792,8 @@ export async function start () {
   // Cost, saturated (pilot two's benchPasses): the loop held, k steps (or k fields, or k marches) in
   // one submission timed submit to done, untimed (the profiler gives every pass, live). The per pass
   // timestamps and benchDraw's least and median of the march are Profile's now (profile()).
-  async function benchPasses ({ k = 20, warm = 10 } = {}) {
+  // draw: false times the step alone
+  async function benchPasses ({ k = 20, warm = 10, draw = true } = {}) {
     const keepPace = opts.pace
     opts.pace = 2
     await new Promise(resolve => { const f = () => (sim.time >= warm ? resolve() : setTimeout(f, 50)); f() })
@@ -795,6 +812,7 @@ export async function start () {
     const f = renderer.field
     const row = { particles: sim.n, container: geo.describe, field: `${f.rx}x${f.ry}x${f.rz}`, px: `${canvas.width}x${canvas.height}` }
     row.step = await time((e, m) => { for (let j = 0; j < m; j++) sim.step(e, FRAME, simOpts(), []) })
+    if (!draw) { tex.destroy(); running = true; last = performance.now(); nextFrame(); return row }
     row.fieldBuild = await time((e, m) => { for (let j = 0; j < m; j++) renderer.buildField(e, look) })
     row.resolution = opts.resolution
     row.march = await time((e, m) => { for (let j = 0; j < m; j++) renderer.drawView(e, tex.createView(), c, viewOpts(), geo, null, screenSize()) })

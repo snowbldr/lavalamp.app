@@ -63,13 +63,26 @@
 // here"). Measured first, by the timestamps at 189k particles: the grid (splat, solve, read back) was
 // about 1 ms of the pilot's 7.3, the band's six neighbour walks about 5.7. So the band's walks are what
 // it cuts: g2p lists the band particles, nbrBuild walks the cells once for each and lists its
-// neighbours (within SKIN radii), and the density, relax, kick and viscosity passes read the list.
+// neighbours (within List reach radii), and the density, relax, kick and viscosity passes read the list.
 // Steps 7.35 to 5.12 ms (Relax 10.88), the lava's numbers as the pilot's. Tried first and rejected,
 // by the number: a thinner band (Band by reach) alone saved nothing (the bulk 47% to 64%, the step
 // 7.4 to 7.6 ms): a workgroup of sorted particles at the surface costs as much with a few band
 // particles in it as with all; and the sweeps in tiles of workgroup memory (see gridNodes).
 // Two knobs raise the bulk further: Band by reach (the band from the particle itself, fractions of a
 // cell) and Pot bulk (the pots' deep lava); with both the step is 4.44 ms. ?fastGrid=0 is the pilot.
+//
+// The band's walks, cheaper (Robert: "work on teh surface zone's neighbour walk"). By the profiler at
+// 191k, a step's band was the list's build 0.46, two densities 0.59, two relaxes 0.79, the kick 0.33
+// and the viscosity 0.46 ms (medians), about 2.7 of a 5 ms step, linear in the band's count. Kept:
+// Fused (the first density summed while the list is built: the build already measures every pair, in
+// the walk's order, so the sums are the density pass's own; one walk fewer) and List reach 1 (was
+// 1.05 radii: lists 57 long against 65, MAXN 96 and the list's room half the particles, 37 against
+// 52 MB at 191k). Step, least of 4 alternating rounds: 157k 4.72 to 4.16 ms, 191k 5.25 to 4.70, 246k
+// 6.90 to 6.05; the lava's numbers as before. Off by default, a retune: One walk (the kick and the
+// viscosity in one walk, 4 to 5% more, more small pieces off a slice) and Band iterations 1 (a
+// third more off the step, a softer surface: more free pieces). Tried and dropped, no gain by the
+// number: the band's passes sized by an indirect dispatch (the early returns cost nothing measurable)
+// and a neighbour's two pressures read as one pair.
 //
 // Merge (variable size particles, see mergeCells): off by default. It keeps the lava's mass and heat
 // to the particle and the chopping (a slice left 50 and 35 small pieces at 0.3 and 1.5 s), and cuts
@@ -111,9 +124,9 @@ ${body}
     }
   }`
 }
-const MAXN = 112 // a band particle's listed neighbours (73 within the radius at the rest packing, 85 within the skin)
-const NB_SHARE = 0.6 // the list's room, of the particles (the band is about 30 to 50% of them)
-const SKIN = 1.05 // listed within this many radii: the relax moves a particle about a tenth of a spacing an iteration
+const MAXN = 96 // a band particle's listed neighbours (73 within the radius at the rest packing; 189k, List reach 1: mean 57, 31 of 48k over 96)
+const NB_SHARE = 0.5 // the list's room, of the particles (the band is 25 to 33% of them by reach, more by cell; past it a particle walks the cells)
+
 
 const SHADER = /* wgsl */`
 struct Params {
@@ -134,7 +147,7 @@ struct Params {
   liquid: f32, fullFrac: f32, omega: f32, gridConduct: f32,
   pad0: u32, byReach: u32, bandR: f32, potBulk: f32,
   merge: u32, ratio: u32, mergeDepth: f32, listed: u32,
-  nbCap: u32, mergeHeat: f32, pad3: u32, pad4: u32,
+  nbCap: u32, mergeHeat: f32, walks: u32, skin: f32,
 }
 struct Geo { n: array<vec4f, 6>, t1: array<vec4f, 6>, t2: array<vec4f, 6>, lines: vec4f }
 struct Element { x: f32, z: f32, radius: f32, half: f32, heat: f32, glow: f32, halfZ: f32, pot: f32 }
@@ -625,12 +638,21 @@ ${neighbours(`
         let g = 1.0 - r / P.radius;
         d += g * g;
         dn += g * g * g;`)}
+  densityEnd(i, p, d, dn);
+}
+// the density's sums (the neighbours') to its pressures, the glass's share added
+fn densityEnd(i: u32, p: vec3f, d0: f32, dn0: f32) {
+  var d = d0;
+  var dn = dn0;
   if (F[HOME(i)] < 0.0) { let gs = glass(p, 0.0, 0.0); d += gs.d; dn += gs.dn; }
   F[DENS(i)] = d;
   F[PRESS(i)] = P.stiffness * (d - P.rest);
   F[NEAR(i)] = P.near * dn;
   atomicAdd(&A[MEAN()], u32(d * 64.0));
 }
+// The band's walks (the fast grid's switches, see the header): the first density summed by the list's
+// build (fused), the kick and the viscosity in one walk
+const WALK_FUSE = 1u;
 
 @compute @workgroup_size(${WG})
 fn relax(@builtin(global_invocation_id) id: vec3u) {
@@ -763,6 +785,67 @@ ${neighbours(`
   let around = select(t, heat / weight, weight > 0.0);
   F[TEMPOUT(i)] = t + P.conduction * (around - t);
 }
+// One walk (kickVisc): the kick and the viscosity in one walk. Apart, the viscosity read every velocity after the
+// kick; here both read them before it (the kick's own change and the viscosity's are added after), so it
+// is not the same sum: a retune, measured against the two walks.
+@compute @workgroup_size(${WG})
+fn kickVisc(@builtin(global_invocation_id) id: vec3u) {
+  let i = pick(id.x);
+  if (i == NONE) { return; }
+  let slot = id.x;
+  let p = V[POS(i)].xyz;
+  let vi = V[VEL(i)].xyz;
+  let t = F[TEMP(i)];
+  let home = F[HOME(i)];
+  if (bulk(i)) { V[VELOUT(i)] = vec4f(vi, 0.0); F[TEMPOUT(i)] = t + P.conduction * P.gridConduct * (sampleCells(p).y - t); return; }
+  let inTank = home < 0.0;
+  let wg = wallGap(p);
+  let onWall = inTank && wg.w < 2.0;
+  let mean = f32(atomicLoad(&A[MEAN()])) / 64.0 / f32(P.n);
+  let kicks = P.wobble > 0.0 && P.kick > 0.0 && F[DENS(i)] < P.kickBelow * mean && !onWall;
+  let visc = P.viscosity > 0.0 && P.wobble > 0.0;
+  var ksum = p - V[PX(i)].xyz;
+  var kw = 1.0;
+  var impulse = vec3f(0.0);
+  var total = 0.0;
+  var weight = 0.0;
+  var heat = 0.0;
+${neighbours(`
+        let pj = V[POS(j)];
+        let dv = pj.xyz - p;
+        let r = length(dv);
+        if (r >= P.radius) { continue; }
+        var g = 1.0 - r / P.radius;
+        if (kicks) { ksum += g * (pj.xyz - V[PX(j)].xyz); kw += g; }
+        if (visc && r > 0.0) {
+          let u = dv / r;
+          let approach = dot(vi - V[VEL(j)].xyz, u);
+          if (approach > 0.0) {
+            let w = min(1.0, P.dt * g * P.viscosity) * 0.5;
+            impulse += w * approach * u;
+            total += w;
+          }
+        }
+        let other = F[HOME(j)];
+        if (home >= 0.0 && other >= 0.0 && other != home) { g *= P.glass; }
+        weight += g;
+        heat += g * pj.w;`)}
+  var v = vi;
+  if (kicks) {
+    v += ksum / kw / P.dt * P.kick * P.jacobi;
+    let speed = length(v);
+    let limit = P.cap * P.gravity;
+    if (speed > limit) { v *= limit / speed; }
+  }
+  if (inTank && wg.w < 1.0) {
+    let into = dot(v, wg.xyz);
+    if (into > 0.0) { v -= into * wg.xyz; }
+  }
+  if (total > 0.0) { v -= impulse * ((1.0 - exp(-total)) / total); }
+  V[VELOUT(i)] = vec4f(v, 0.0);
+  let around = select(t, heat / weight, weight > 0.0);
+  F[TEMPOUT(i)] = t + P.conduction * (around - t);
+}
 @compute @workgroup_size(${WG})
 fn copyBoth(@builtin(global_invocation_id) id: vec3u) {
   let i = pickPlain(id.x);
@@ -825,26 +908,36 @@ fn nbrList(slot: u32) -> vec2u {
   return vec2u(slot, NB[P.nbCap * ${MAXN}u + slot]);
 }
 @compute @workgroup_size(${WG})
+// With WALK_FUSE the first density is summed here too (the walk sees every neighbour the list will,
+// in the same order, so the sums are the density pass's own), and a band particle past the list's
+// room still walks here for its density.
 fn nbrBuild(@builtin(global_invocation_id) id: vec3u) {
   let i = pick(id.x);
-  if (i == NONE || id.x >= P.nbCap) { return; }
+  let fuse = (P.walks & WALK_FUSE) != 0u;
+  let listed = id.x < P.nbCap;
+  if (i == NONE || (!listed && !fuse)) { return; }
   let p = V[POS(i)].xyz;
   let c = cellOf3(p);
-  let reach = P.radius * ${SKIN};
+  let reach = P.radius * P.skin;
   var m = 0u;
+  var d = 0.0;
+  var dn = 0.0;
   for (var dz = -1; dz <= 1; dz++) {
     for (var dy = -1; dy <= 1; dy++) {
       let run = rowRun(c, dy, dz);
       for (var k = run.x; k < run.y; k++) {
         let j = U[SORTED(k)];
         if (j == i) { continue; }
-        if (length(V[POS(j)].xyz - p) >= reach) { continue; }
-        if (m < ${MAXN}u) { NB[m * P.nbCap + id.x] = j; }
+        let r = length(V[POS(j)].xyz - p);
+        if (r >= reach) { continue; }
+        if (r < P.radius) { let g = 1.0 - r / P.radius; d += g * g; dn += g * g * g; }
+        if (listed && m < ${MAXN}u) { NB[m * P.nbCap + id.x] = j; }
         m++;
       }
     }
   }
-  NB[P.nbCap * ${MAXN}u + id.x] = select(NONE, m, m <= ${MAXN}u);
+  if (listed) { NB[P.nbCap * ${MAXN}u + id.x] = select(NONE, m, m <= ${MAXN}u); }
+  if (fuse) { densityEnd(i, p, d, dn); }
 }
 // fixed point for the splat's integer atomics: velocity times weight, weight, temperature times weight
 const VS = 256.0;
@@ -1391,7 +1484,7 @@ const LABELS = {
   g2p: 'velocity and band list',
   nbrBuild: 'neighbour list', density: 'density', relax: 'relax', copyPos: 'copy',
   kick: 'kick', viscConduct: 'viscosity and heat', copyBoth: 'copy',
-  erode: 'depth', split: 'split', mergeCells: 'merge'
+  erode: 'depth', split: 'split', mergeCells: 'merge', kickVisc: 'kick and viscosity'
 }
 
 // The 2D GPU lamp's defaults as pilot two carried them (radius 25, Pull 2700 over rest 400, Near
@@ -1424,7 +1517,7 @@ export const FIRE_DEFAULTS = {
 // s two sided, and fell to 11.8 one sided as the pool swelled.
 // Robert's first tune ("this is what's looking good so far, for FLIP N RELAX. Let's start here"): FLIP 0 (pure
 // PIC, a thick calm bulk), 8 sweeps, Packing 0.5; the pilot's were FLIP 0.5, 20 sweeps, Packing 0.1.
-export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'reach', potBulk: 1, merge: false, ratio: 8, mergeDepth: 1, mergeHeat: 0.05, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
+export const HYBRID_DEFAULTS = { skin: 1.0, walkFuse: true, walkKV: false, bandIters: 2, restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'reach', potBulk: 1, merge: false, ratio: 8, mergeDepth: 1, mergeHeat: 0.05, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
 const MERGE_RATIOS = [2, 4, 8]
 const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
@@ -1496,7 +1589,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
 
   const module = device.createShaderModule({ code: SHADER, label: 'tank3d sim' })
   module.getCompilationInfo().then(info => { for (const m of info.messages) if (m.type === 'error') console.error(`sim ${m.lineNum}:${m.linePos} ${m.message}`) })
-  const entries = ['drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3', 'clearGrid', 'staticCells', 'p2g', 'gridCells', 'gridFaces', 'classify', 'divergence', 'solveRed', 'solveBlack', 'project', 'g2p', 'gridNodes', 'cellPrep', 'nbrBuild', 'resetFree', 'erode', 'split', 'mergeCells']
+  const entries = ['kickVisc', 'drift', 'clearCells', 'countCells', 'scanBlocks', 'scanSums', 'scanAdd', 'scatter', 'density', 'relax', 'copyPos', 'kick', 'viscConduct', 'copyBoth', 'gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3', 'clearGrid', 'staticCells', 'p2g', 'gridCells', 'gridFaces', 'classify', 'divergence', 'solveRed', 'solveBlack', 'project', 'g2p', 'gridNodes', 'cellPrep', 'nbrBuild', 'resetFree', 'erode', 'split', 'mergeCells']
   const layout0 = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
@@ -1689,6 +1782,8 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pu[67] = h.on && h.fast ? 1 : 0 // the band's list (the fast grid)
     pu[64] = mergeOn(h) ? 1 : 0; pu[65] = MERGE_RATIOS.includes(+h.ratio) ? +h.ratio : 8; pf[66] = Math.max(0, Math.round(h.mergeDepth)); pf[69] = h.mergeHeat
     pu[68] = nbCap
+    pf[71] = h.skin // the list's reach, radii (HYBRID_DEFAULTS skin)
+    pu[70] = h.on && h.fast && h.walkFuse ? 1 : 0 // WALK_FUSE
     device.queue.writeBuffer(buffers.params, 0, pdata)
     wf.fill(0)
     lit.forEach((el, k) => wf.set([el.x, el.z, el.radius, el.half, el.heat, el.glow, el.halfZ, el.pot], k * 8))
@@ -1744,10 +1839,16 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
       for (let k = 0; k < hy.iters; k++) { run(p, 'solveRed', nc); run(p, 'solveBlack', nc) }
       run(p, 'project', nn)
     })
+    // The band's walks with the fast grid: the first density in the list's build (Fused), the kick and
+    // the viscosity in one walk (One walk), Band iterations of the relaxation; else as before
+    const listed = hy.on && tiled
+    const fuse = listed && hy.walkFuse
+    const kv = listed && hy.walkKV
+    const iters = listed ? Math.max(1, Math.min(2, Math.round(hy.bandIters))) : 2
     phase('read back', p => { if (hy.on) run(p, 'g2p', groups) })
-    phase('relax', p => { if (hy.on && tiled) run(p, 'nbrBuild', groups); for (let k = 0; k < 2; k++) { run(p, 'density', groups); run(p, 'relax', groups); run(p, 'copyPos', groups) } })
-    phase('kick', p => run(p, 'kick', groups))
-    phase('viscosity', p => { run(p, 'viscConduct', groups); run(p, 'copyBoth', groups) })
+    phase('relax', p => { if (listed) run(p, 'nbrBuild', groups); for (let k = 0; k < iters; k++) { if (!(k === 0 && fuse)) run(p, 'density', groups); run(p, 'relax', groups); run(p, 'copyPos', groups) } })
+    if (!kv) phase('kick', p => run(p, 'kick', groups))
+    phase('viscosity', p => { run(p, kv ? 'kickVisc' : 'viscConduct', groups); run(p, 'copyBoth', groups) })
     phase('merge', p => {
       if (!mergeOn(hy)) return
       if (!merged) { run(p, 'resetFree', groups); merged = true } // the stack, empty (nothing merged yet)
