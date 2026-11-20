@@ -32,6 +32,10 @@
 //     its neighbours on a normal lit together, and the ceiling's bottles chilled the same way. Only
 //     the lit heaters and chillers go to the GPU, and the floor's and ceiling's glass test only the
 //     mouths near a particle, so dozens of pots cost about what ten did.
+//   - The honeycombs (hex.js, patterns.js; Robert: "no more pots and bottles. geating honeycomb and
+//     cooling honeycomb"): the floor and the ceiling each one tiling of hexagonal cells, every cell a
+//     pot (containHex, the cell's glass, the same heat and HOME), lit from a Pattern or fire() (the
+//     honeycombs' firing in createSim). The pots stay behind the Floor select.
 // Not carried: the eddies and drifters (the 2D lamp's Turbulence), the music, the lids.
 //
 // FLIP N RELAX (Robert: "is FLIP way faster? Do we just need to do it?" then "could we build a
@@ -102,6 +106,8 @@
 // moves: a rising column or a sheared pool stays fine, and merging it is a look Robert has to judge.
 
 import { POT_WGSL, potTable, MAX_POTS, POT_FLOATS, inPot, potExtent } from './pots.js'
+import { HEX_WGSL, hexTable, inCell } from './hex.js'
+import { patternCells, patternWait, clusterOf } from './patterns.js'
 import { SPACING } from './geometry.js'
 import { computePhase } from './profile.js'
 
@@ -161,6 +167,9 @@ struct Params {
   nbCap: u32, mergeHeat: f32, walks: u32, skin: f32,
   calm: u32, calmSpeed: f32, calmShear: f32, calmThick: f32,
   deep: u32, tier: u32, tierDepth: f32, pad1: f32,
+  hex: f32, hexF: f32, hexA: f32, hexDepth: f32,
+  hexOX: f32, hexOZ: f32, hexQ0: f32, hexR0: f32,
+  hexW: f32, hexH: f32, hexOpen: f32, pad3: f32,
 }
 // lamp: the cylinder's lamp profile (geometry.js): floor y, ceiling y, end radius, taper height (0: straight)
 struct Geo { n: array<vec4f, 6>, t1: array<vec4f, 6>, t2: array<vec4f, 6>, lines: vec4f, lamp: vec4f }
@@ -196,6 +205,7 @@ fn cylRAt(y: f32) -> f32 {
   return P.cylR - taperSlope() * past;
 }
 ${POT_WGSL}
+${HEX_WGSL}
 
 fn POS(i: u32) -> u32 { return i; }
 fn POSOUT(i: u32) -> u32 { return P.capacity + i; }
@@ -283,6 +293,33 @@ fn containRow(i: u32, pIn: vec3f, first: u32, count: u32, isFloor: bool) -> vec3
   if (inside2(b, l)) { return q; }
   return potWorld(b, nearest2(b, l), q);
 }
+// A honeycomb (hex.js): keep a particle past the row's line inside the cell it entered by, as
+// containRow does a pot's; one that comes down on a wall goes back up as far as it went past. The side
+// walls then clip it (containIn), as they clip a cell cut by the container's edge.
+fn containHex(i: u32, pIn: vec3f, isFloor: bool) -> vec3f {
+  var p = pIn;
+  let first = select(0u, P.nCeil, isFloor);
+  let count = select(P.nCeil, P.nFloor, isFloor);
+  var k = i32(F[HOME(i)]);
+  if (k < i32(first) || k >= i32(first + count)) {
+    let c = hexRound(p.x, p.z);
+    let id = hexId(c, isFloor);
+    if (id < 0 || hexReach(p.xz - hexCentre(c)) > P.hexA) {
+      F[HOME(i)] = -1.0;
+      if (isFloor) { let fl = floorAt(p.z); p.y = fl + min(fl - p.y, P.size); }
+      else { let ce = ceilAt(p.z); p.y = ce - min(p.y - ce, P.size); }
+      return p;
+    }
+    k = id;
+    F[HOME(i)] = f32(k);
+  }
+  let ctr = hexCentre(hexQR(u32(k)));
+  let d = hexClamp(p.xz - ctr, P.hexA);
+  p.x = ctr.x + d.x;
+  p.z = ctr.y + d.y;
+  if (isFloor) { p.y = max(p.y, floorAt(p.z) - P.hexDepth); } else { p.y = min(p.y, ceilAt(p.z) + P.hexDepth); }
+  return p;
+}
 // The side walls: the tank's four planes (left, right, front, back) or the cylinder's side.
 fn containSides(pIn: vec3f) -> vec3f {
   var p = pIn;
@@ -313,6 +350,29 @@ fn contain(i: u32, pIn: vec3f) -> vec3f {
 }
 fn containIn(i: u32, pIn: vec3f) -> vec3f {
   var p = pIn;
+  if (P.hex > 0.5) {
+    if (p.y < floorAt(p.z)) { p = containHex(i, p, true); }
+    else if (p.y > ceilAt(p.z)) { p = containHex(i, p, false); }
+    else { F[HOME(i)] = -1.0; return containSides(p); }
+    // a cell cut by the side wall: the cell and the wall in turn until the lava is in both
+    // (alternating projections onto two convex sets; once each left 159 particles of the cylinder's
+    // rim cells up to 0.3 spacings into a wall at the glass, twice the same)
+    p = containSides(p);
+    let k = F[HOME(i)];
+    if (k >= 0.0) {
+      let isFloor = k >= f32(P.nCeil);
+      let ctr = hexCentre(hexQR(u32(k)));
+      for (var it = 0; it < 8; it++) {
+        if (hexReach(p.xz - ctr) <= P.hexA * 1.0001) { break; }
+        p = containHex(i, p, isFloor);
+        p = containSides(p);
+      }
+      // in a frustum the glass leans in, and a rim cell's deepest corner can lie wholly outside it: no
+      // place at that height, so up (down at the ceiling) half a spacing a step until there is
+      if (hexReach(p.xz - ctr) > P.hexA * 1.0001) { p.y += select(-0.5, 0.5, isFloor) * P.spacing; p = containHex(i, p, isFloor); }
+    }
+    return p;
+  }
   if (p.y < floorAt(p.z)) {
     if (P.nFloor > 0u) { p = containRow(i, p, P.nCeil, P.nFloor, true); }
     else { F[HOME(i)] = -1.0; let fl = floorAt(p.z); p.y = fl + min(fl - p.y, P.size); }
@@ -399,6 +459,7 @@ fn glass(p: vec3f, pi: f32, ni: f32) -> GS {
     let j0 = i32(floor((b0 - span) / s));
     let j1 = i32(ceil((b0 + span) / s));
     let holes = k == 2u || k == 3u;
+    if (holes && P.hex > 0.5) { continue; } // the honeycombs: every point a mouth or a wall a spacing wide (hex.js)
     var near: Near;
     near.n = 0u;
     if (holes) { near = nearMouths(p, k == 2u); }
@@ -469,6 +530,49 @@ fn glass(p: vec3f, pi: f32, ni: f32) -> GS {
   return acc;
 }
 
+// across and through a lit pot (turned with it), or from a cell's centre (the honeycombs)
+fn elUV(el: Element, p: vec3f) -> vec2f {
+  if (P.hex > 0.5) { return vec2f(p.x - el.x, p.z - el.z); }
+  return potUV(u32(el.pot), p);
+}
+// A cell's glass (the honeycombs): its six walls and its end as the glass layer is, half a spacing
+// behind each, but summed in closed form (an even layer of points 1 / s^2 to the area, the plane taken
+// as endless): over the disc of points within the radius at distance D, with x = 1 - D / R,
+//   sum g^2 = 2 pi R^2 / s^2 (x^3 / 3 - x^4 / 4), sum g^3 = 2 pi R^2 / s^2 (x^4 / 4 - x^5 / 5),
+//   the push along the normal 2 pi D R / s^2 (pull x^2 / 2 + near x^3 / 3)
+// (at the wall, x = 1 - s / 2R, the first is the header's pi R^2 / 6 s^2 less the half spacing). Without
+// it the lava in a cell had no support at its walls, pulled itself together and packed to 1.7 to 1.9
+// times the lattice (the pool's own 1.19), drawing the pool down into the cells: at lava time 20 the
+// visible pool held 78k particles against the pots' 99k. The container's own glass as for the pool.
+fn layerSum(acc: ptr<function, GS>, D: f32, n: vec3f, pi: f32, ni: f32, dt2: f32) {
+  let R = P.radius;
+  if (D >= R || D <= 0.0) { return; }
+  let x = 1.0 - D / R;
+  let k = 6.2831853 * R * R / (P.spacing * P.spacing);
+  let x2 = x * x; let x3 = x2 * x; let x4 = x3 * x;
+  (*acc).d += k * (x3 / 3.0 - x4 / 4.0);
+  (*acc).dn += k * (x4 / 4.0 - x4 * x / 5.0);
+  (*acc).s += n * (6.2831853 * D * R / (P.spacing * P.spacing) * (pi * P.wallPull * x2 / 2.0 + ni * P.wallNear * x3 / 3.0) * dt2);
+}
+fn cellGlass(i: u32, p: vec3f, pi: f32, ni: f32) -> GS {
+  var acc = glass(p, pi, ni); // the side walls, where a cell is cut by them
+  if (P.wallNear <= 0.0 && P.wallPull <= 0.0) { return acc; }
+  let k = F[HOME(i)];
+  let isFloor = k >= f32(P.nCeil);
+  let dt2 = P.dt * P.dt;
+  let half = 0.5 * P.spacing;
+  let d = p.xz - hexCentre(hexQR(u32(k)));
+  var nrm = array<vec2f, 3>(vec2f(1.0, 0.0), vec2f(0.5, SQ3 * 0.5), vec2f(-0.5, SQ3 * 0.5));
+  for (var j = 0; j < 3; j++) {
+    let a = dot(d, nrm[j]);
+    layerSum(&acc, P.hexA - a + half, vec3f(nrm[j].x, 0.0, nrm[j].y), pi, ni, dt2);
+    layerSum(&acc, P.hexA + a + half, vec3f(-nrm[j].x, 0.0, -nrm[j].y), pi, ni, dt2);
+  }
+  // the end: the floor's cells' bottom, the ceiling's top
+  let past = select(p.y - ceilAt(p.z), floorAt(p.z) - p.y, isFloor);
+  layerSum(&acc, P.hexDepth - past + half, vec3f(0.0, select(1.0, -1.0, isFloor), 0.0), pi, ni, dt2);
+  return acc;
+}
 // simulation.js powerAt: the warm up front from the middle, then floorHeat with floorGlow under
 // each lit pot (across x and z), capped at 3.
 fn heaterPower(x: f32, z: f32) -> f32 {
@@ -481,7 +585,7 @@ fn heaterPower(x: f32, z: f32) -> f32 {
   for (var e = 0u; e < P.elements; e++) {
     let el = W.el[e];
     if (el.glow <= 0.0 || el.pot < nc) { continue; }
-    let uv = potUV(u32(el.pot), vec3f(x, 0.0, z));
+    let uv = elUV(el, vec3f(x, 0.0, z));
     let dx = uv.x / el.half;
     let dz = uv.y / el.halfZ;
     power += P.floorGlow * el.glow * exp(-dx * dx - dz * dz);
@@ -545,7 +649,7 @@ fn driftOne(i: u32) -> vec4f {
       continue;
     }
     // across and through its pot (turned with it; the core's half and halfZ are the pot's own axes)
-    let uv = potUV(u32(el.pot), p);
+    let uv = elUV(el, p);
     let dx = uv.x * el.radius / el.half;
     let dz = uv.y * el.radius / el.halfZ;
     let dy = select(fromFloor, ceilAt(p.z) - p.y, chill);
@@ -716,6 +820,7 @@ fn densityEnd(i: u32, p: vec3f, d0: f32, dn0: f32) {
   var dn = dn0;
   F[LDENS(i)] = d0;
   if (F[HOME(i)] < 0.0) { let gs = glass(p, 0.0, 0.0); d += gs.d; dn += gs.dn; }
+  else if (P.hex > 0.5) { let gs = cellGlass(i, p, 0.0, 0.0); d += gs.d; dn += gs.dn; }
   F[DENS(i)] = d;
   F[PRESS(i)] = P.stiffness * (d - P.rest);
   F[NEAR(i)] = P.near * dn;
@@ -748,6 +853,7 @@ ${neighbours(`
         own += u * ((pi * g + ni * g * g) * dt2 * mj);
         pushed -= u * ((F[PRESS(j)] * g + F[NEAR(j)] * g * g) * dt2 * mj) * P.share;`)}
   if (F[HOME(i)] < 0.0) { let gs = glass(p, pi, ni); own += gs.s; pushed -= gs.s * P.share; }
+  else if (P.hex > 0.5) { let gs = cellGlass(i, p, pi, ni); own += gs.s; pushed -= gs.s * P.share; }
   var delta = (pushed - own) * P.jacobi;
   let prev = V[DELTA(i)].xyz;
   if (P.damp < 1.0 && dot(delta, prev) < 0.0) { delta *= P.damp; }
@@ -1050,6 +1156,10 @@ fn GF_DIST(k: u32) -> u32 { return 15u * NN() + P.capacity + 1u + k; } // Merge:
 fn GF_MOVE(k: u32) -> u32 { return 17u * NN() + P.capacity + 1u + 3u * k; } // Calm merge: the cell's mean move this step, xyz
 fn GF_CALM(k: u32) -> u32 { return 16u * NN() + P.capacity + 1u + k; } // Calm merge: 2 calm enough to merge in, 1 to stay merged, 0 neither
 const DEEP = 15.0;
+// the bulk's packing in a cell: in the honeycombs' cells only their open share (hex.js) of a grid cell
+// can hold lava (the walls take the rest), so the target is that share of it; held to the full
+// packing, the cells' bulk packed 1.34 times the lattice in FLIP N RELAX against 1.19 in Relax
+fn restAt(k: u32) -> f32 { return select(P.restCell, P.restCell * P.hexOpen, P.hex > 0.5 && GF[GF_STATIC(k)] == 2.0); }
 fn bulk(i: u32) -> bool { return P.hyb == 1u && GF[GF_FLAG(i)] > 0.5; }
 
 @compute @workgroup_size(${WG})
@@ -1077,6 +1187,7 @@ fn staticCells(@builtin(global_invocation_id) id: vec3u) {
     let count = select(P.nCeil, P.nFloor, below);
     for (var o = 0u; o < 9u && !pot; o++) {
       let y = select(x + (vec3f(cornerOf(o)) - 0.5) * P.origin.w, x, o == 8u);
+      if (P.hex > 0.5) { if (hexCellAt(y, below) >= 0) { pot = true; } continue; }
       for (var j = first; j < first + count; j++) { if (inPot(j, y)) { pot = true; break; } }
     }
     solid = !pot;
@@ -1135,7 +1246,8 @@ fn gridCells(@builtin(global_invocation_id) id: vec3u) {
   if (solid) { ty = 2.0; } else if (w >= P.liquid * rho) { ty = 1.0; }
   GF[GF_TYPE(k)] = ty;
   GF[GF_OK(k)] = select(0.0, 1.0, solid || (!pot && w >= P.fullFrac * rho));
-  GF[GF_SUP(k)] = select(select(min(w / rho, 1.0), 3.0 + min(w / rho, 1.0), pot), 2.0, solid);
+  let su = min(w / restAt(k), 1.0); // a honeycomb cell full at its open share (restAt)
+  GF[GF_SUP(k)] = select(select(su, 3.0 + su, pot), 2.0, solid);
   if (ty != 1.0) { GF[GF_Q(k)] = 0.0; }
 }
 fn solidSide(q: vec3i) -> bool { return !cellValid(q) || GF[GF_TYPE(cellIndex(q))] > 1.5; }
@@ -1183,7 +1295,7 @@ fn divergence(@builtin(global_invocation_id) id: vec3u) {
   var d = 0.0;
   for (var c = 0u; c < 3u; c++) { d += GF[GF_V(0u, c, nid(q + axisOf(c)))] - GF[GF_V(0u, c, nid(q))]; }
   d /= P.origin.w;
-  let e = GF[GF_W(k)] / P.restCell - 1.0;
+  let e = GF[GF_W(k)] / restAt(k) - 1.0;
   GF[GF_DIV(k)] = d - P.packing * select(max(e, 0.0), e, P.suck > 0.5 && GF[GF_FULL(k)] > 0.5) / P.dt;
 }
 // Red black Gauss Seidel, over relaxed: q such that the lava's faces lose the divergence; empty cells
@@ -1238,7 +1350,7 @@ fn gridNodes(@builtin(global_invocation_id) id: vec3u) {
     if (solid) { ty = 2.0; } else if (w >= P.liquid * P.restCell) { ty = 1.0; }
     GF[GF_TYPE(k)] = ty;
     GF[GF_OK(k)] = select(0.0, 1.0, solid || (!pot && w >= P.fullFrac * P.restCell));
-    let su = min(w / P.restCell, 1.0);
+    let su = min(w / restAt(k), 1.0); // a honeycomb cell full at its open share (restAt)
     GF[GF_SUP(k)] = select(select(su, 3.0 + su, pot), 2.0, solid);
     if (ty != 1.0) { GF[GF_Q(k)] = 0.0; }
   }
@@ -1284,7 +1396,7 @@ fn cellPrep(@builtin(global_invocation_id) id: vec3u) {
   var d = 0.0;
   for (var c = 0u; c < 3u; c++) { d += GF[GF_V(0u, c, nid(q + axisOf(c)))] - GF[GF_V(0u, c, nid(q))]; }
   d /= P.origin.w;
-  let e = GF[GF_W(k)] / P.restCell - 1.0;
+  let e = GF[GF_W(k)] / restAt(k) - 1.0;
   GF[GF_DIV(k)] = d - P.packing * select(max(e, 0.0), e, P.suck > 0.5 && full) / P.dt;
 }
 @compute @workgroup_size(${WG})
@@ -1642,7 +1754,7 @@ fn calmCells(@builtin(global_invocation_id) id: vec3u) {
 // in a neck a cell or two wide, PIC averages the two to nothing); in a pot the tank's read empty, and
 // only lava deeper than Pot bulk cells under the line may be bulk.
 const DIAG = 0.57735027;
-fn supportAt(x: vec3f, potSide: bool) -> f32 {
+fn supportAt(x: vec3f, potSide: bool, open: bool) -> f32 {
   let f = (x - P.origin.xyz) / P.origin.w - vec3f(0.5);
   let b = vec3i(floor(f));
   let fr = f - floor(f);
@@ -1653,17 +1765,39 @@ fn supportAt(x: vec3f, potSide: bool) -> f32 {
     var v = 1.0; // past the grid: closed
     if (cellValid(q)) {
       let e = GF[GF_SUP(cellIndex(q))];
-      if (e > 2.5) { v = select(0.0, e - 3.0, potSide); }
-      else if (e < 1.5) { v = select(e, 0.0, potSide); }
+      if (e > 2.5) { v = select(select(0.0, e - 3.0, potSide), e - 3.0, open); }
+      else if (e < 1.5) { v = select(select(e, 0.0, potSide), e, open); }
     }
     s += tri3(fr, d) * v;
   }
   return s;
 }
+// The honeycombs: the line is open where no cell is lit near. A pot's mouth is a spot on the floor; the
+// honeycomb is every spot, so reading every cell as empty from the pool (and the pool from a cell) put
+// the pool's bottom layer and every cell's top layer in the band: 152k band particles against the pots'
+// 68k at Robert's link (546k, FLIP N RELAX), the step 12.5 ms against 7.5. Now the pool over a cell and
+// the cell's lava read across the line as it is (both may be bulk) unless a lit cell of that honeycomb
+// is within two cells, where the hot thread needs the band as the pots' mouths do.
+fn litNear(p: vec3f, isFloor: bool) -> bool {
+  let nc = f32(P.nCeil);
+  for (var e = 0u; e < P.elements; e++) {
+    let el = W.el[e];
+    if (el.glow <= 0.0 || (el.pot >= nc) != isFloor) { continue; }
+    if (length(p.xz - vec2f(el.x, el.z)) < 2.0 * el.radius) { return true; }
+  }
+  return false;
+}
 fn reachBulk(p: vec3f, home: f32) -> bool {
   let inPot = home >= 0.0;
-  if (inPot) {
-    if (P.potBulk <= 0.0) { return false; }
+  var open = false;
+  if (P.hex > 0.5) {
+    let reach = (P.bandR + 1.0) * P.origin.w;
+    let toFloor = abs(p.y - floorAt(p.z));
+    let toCeil = abs(ceilAt(p.z) - p.y);
+    open = (toFloor > reach && toCeil > reach) || !litNear(p, toFloor < toCeil);
+  }
+  if (inPot && P.potBulk <= 0.0) { return false; }
+  if (inPot && !open) {
     let depth = select(p.y - ceilAt(p.z), floorAt(p.z) - p.y, home >= f32(P.nCeil));
     if (depth < P.potBulk * P.origin.w) { return false; }
   }
@@ -1672,7 +1806,7 @@ fn reachBulk(p: vec3f, home: f32) -> bool {
     var d: vec3f;
     if (k < 6u) { d = vec3f(axisOf(k / 2u)) * select(-1.0, 1.0, (k & 1u) == 1u); }
     else { let o = cornerOf(k - 6u); d = (vec3f(o) * 2.0 - 1.0) * DIAG; }
-    if (supportAt(p + d * r, inPot) < P.fullFrac) { return false; }
+    if (supportAt(p + d * r, inPot, open) < P.fullFrac) { return false; }
   }
   return true;
 }
@@ -1836,6 +1970,24 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     if (!any) break
   }
   const local = { floorAt: geo.floorAt, ceilAt: geo.ceilAt }
+  const honey = layout.kind === 'honeycomb'
+  // the heating honeycomb's cells full (hex.js), as the floor's pots, the cooling honeycomb's empty
+  if (honey) {
+    const h = layout.honey
+    const m = 0.3 * spacing
+    for (const c of layout.floor) {
+      const line = geo.floorAt(c.z)
+      for (let y = line - h.depth + 0.5 * spacing; y < line; y += spacing) {
+        for (let z = c.z - 2 * h.a / Math.sqrt(3) + 0.5 * spacing; z < c.z + 2 * h.a / Math.sqrt(3); z += spacing) {
+          for (let x = c.x - h.a + 0.5 * spacing; x < c.x + h.a; x += spacing) {
+            const p = [x + jit(), y + jit(), z + jit()]
+            if (!inCell(layout, c, p, geo, m)) continue
+            pts.push(p); homes.push(c.id)
+          }
+        }
+      }
+    }
+  }
   layout.pots.forEach((b, k) => {
     if (!b.row) return
     const [xr, zr] = potExtent(b, round)
@@ -1876,13 +2028,13 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const vec4Bytes = capacity * 16
   const WORLD_BYTES = MAX_ELEMENTS * 32 + MAX_TOUCHES * 64
   const buffers = {
-    params: device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+    params: device.createBuffer({ size: 384, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     world: device.createBuffer({ size: WORLD_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     V: storage(7 * vec4Bytes),
     F: storage(8 * capacity * 4),
     U: storage((4 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
     A: storage((cells + 1 + COUNTERS + 1) * 4),
-    BOT: storage(MAX_POTS * POT_FLOATS * 4),
+    BOT: storage(Math.max(MAX_POTS * POT_FLOATS, honey ? hexTable(layout).length : 0) * 4),
     G: device.createBuffer({ size: 20 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     GA: storage((8 * nodes + 2) * 4),
     GF: storage((20 * nodes + capacity + 1) * 4),
@@ -1901,7 +2053,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     f.fill(1, 6 * capacity, 6 * capacity + n) // every particle a unit of lava
     homes.forEach((h, k) => { f[5 * capacity + k] = h })
     device.queue.writeBuffer(buffers.F, 0, f)
-    device.queue.writeBuffer(buffers.BOT, 0, potTable(layout.pots))
+    device.queue.writeBuffer(buffers.BOT, 0, honey ? hexTable(layout) : potTable(layout.pots))
     const g = new Float32Array(20 * 4)
     geo.planes.forEach((q, k) => { g.set([...q.n, q.d], 4 * k); g.set([...q.t1, 0], 24 + 4 * k); g.set([...q.t2, 0], 48 + 4 * k) })
     g.set(geo.lines, 72)
@@ -2006,10 +2158,70 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     if (o.groups > 0 && heaterTime >= clocks.heat) { fireGroup(elements, o, false); clocks.heat = heaterTime + wait(o.groups) }
     if (o.drops > 0 && chillers.length && heaterTime >= clocks.chill) { fireGroup(chillers, o, true); clocks.chill = heaterTime + wait(o.drops) }
   }
+  // The honeycombs (hex.js, patterns.js). The floor's firings come from the Pattern (a cell and its
+  // cluster, or a ring or a column of cells) and from anything that calls fire (music mode, a
+  // measurement), each a { t, cells, heat, life } (patterns.js); the ceiling's: a cell at random and
+  // its cluster, Drops a Period, chilled at Chill times the heat (the grid's drops). A firing's heat
+  // and life are the 2D lamp's draws (Element heat from 3/8 of it to it, Duration from a third of it to
+  // it) at Vary 1, their means at Vary 0 (the default: the same glob every time); the first firing 1.5
+  // times hotter, as the 2D kick off.
+  const queue = [] // fire()'s firings, waiting for their time
+  const honeyClock = { k: 0, next: -1, chill: -1, pattern: null }
+  const litCell = id => { const el = id < layout.nCeil ? chillers[id] : elements[id - layout.nCeil]; return !!(el && el.heat > 0) }
+  function fireCells (ids, o, chill, heatScale = 1, life0 = null, given = false) {
+    if (!ids.length) return
+    const vary = Math.max(0, Math.min(1, o.vary ?? 0))
+    const lo = ELEMENT_HEAT[0] / ELEMENT_HEAT[1]
+    const heatDraw = o.elementHeat * ((1 - vary) * (1 + lo) / 2 + vary * randomRange(lo, 1))
+    const lifeLo = ELEMENT_LIFE[0] / ELEMENT_LIFE[1]
+    const lifeDraw = o.elementLife * ((1 - vary) * (1 + lifeLo) / 2 + vary * randomRange(lifeLo, 1))
+    const boost = chill || kicked || given ? 1 : FIRST_BOOST
+    if (!chill) kicked = true
+    const heat = heatDraw * heatScale * boost * (chill ? o.chill : 1)
+    const life = life0 ?? lifeDraw
+    let x = 0; let z = 0; let n = 0
+    for (const id of ids) {
+      const el = chill ? chillers[id] : elements[id - layout.nCeil]
+      if (!el) continue
+      el.heat = heat; el.start = heaterTime; el.life = life
+      x += el.x; z += el.z; n++
+    }
+    if (!n) return
+    fired.push({ t: +heaterTime.toFixed(2), chill, pots: n, cells: ids.slice(0, 40), x: Math.round(x / n), z: Math.round(z / n), heat: +heat.toFixed(2), life: +life.toFixed(2) })
+    if (fired.length > 500) fired.shift()
+  }
+  function tickHoney (o) {
+    // Heat reach: how far up into the pool a lit cell's heat goes (the Gaussian's radius, of a cell)
+    const reach = Math.max(0.05, o.reach ?? 1) * layout.honey.f
+    for (const el of elements) el.radius = reach
+    for (const el of chillers) el.radius = reach
+    for (const el of elements) if (el.heat > 0 && heaterTime - el.start > el.life) el.heat = 0
+    for (const el of chillers) if (el.heat > 0 && heaterTime - el.start > el.life) el.heat = 0
+    const name = o.pattern || 'random'
+    if (honeyClock.pattern !== name) { honeyClock.pattern = name; honeyClock.k = 0; honeyClock.next = heaterTime }
+    const po = { speed: o.speed, heatSpots: o.heatSpots, groups: o.groups }
+    if (name !== 'off' && heaterTime >= honeyClock.next) {
+      fireCells(patternCells(layout, name, honeyClock.k++, o.cluster ?? 7, rnd, litCell), o, false)
+      honeyClock.next = heaterTime + patternWait(name, po, rnd)
+    }
+    if (honeyClock.chill < 0) honeyClock.chill = heaterTime + o.heatSpots / Math.max(1e-3, o.drops) * randomRange(0.5, 1.5) * rnd()
+    if (o.drops > 0 && chillers.length && heaterTime >= honeyClock.chill) {
+      const free = layout.ceiling.filter(c => !litCell(c.id))
+      const from = free.length ? free : layout.ceiling
+      fireCells(clusterOf(layout, from[Math.floor(rnd() * from.length)].id, o.chillCluster ?? o.cluster ?? 7), o, true)
+      honeyClock.chill = heaterTime + o.heatSpots / Math.max(1e-3, o.drops) * randomRange(0.5, 1.5)
+    }
+    while (queue.length && queue[0].t <= heaterTime) {
+      const f = queue.shift()
+      const ids = f.cells || []
+      fireCells(ids.filter(id => id >= layout.nCeil), o, false, f.heat ?? 1, f.life ?? null, true)
+      fireCells(ids.filter(id => id < layout.nCeil), o, true, f.heat ?? 1, f.life ?? null, true)
+    }
+  }
   function tickElements (dt, o) {
     heaterTime += dt
     if (heaterTime < WARMUP || !(o.heatSpots > 0)) { for (const el of elements) el.glow = 0; return }
-    if (o.mode === 'groups') tickGroups(o); else tickClocks(o)
+    if (honey) tickHoney(o); else if (o.mode === 'groups') tickGroups(o); else tickClocks(o)
     for (const el of elements) el.glow = el.heat > 0 ? Math.sin(Math.PI * (heaterTime - el.start) / el.life) : 0
     for (const el of chillers) el.glow = el.heat > 0 ? Math.sin(Math.PI * (heaterTime - el.start) / el.life) : 0
   }
@@ -2019,7 +2231,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   let merged = false // something may be merged: split it all back before anything else when Merge goes off
   const mergeOn = h => h.on && h.fast && (h.merge || h.calm) // Merge (the deep bulk) or Calm merge (the calm band too)
 
-  const pdata = new ArrayBuffer(320)
+  const pdata = new ArrayBuffer(384)
   const pu = new Uint32Array(pdata)
   const pf = new Float32Array(pdata)
   const wdata = new ArrayBuffer(WORLD_BYTES)
@@ -2056,6 +2268,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pu[72] = mergeOn(h) && h.calm ? 1 : 0; pf[73] = h.calmSpeed * spacing; pf[74] = h.calmShear * spacing; pf[75] = h.calmThick
     pu[76] = mergeOn(h) && h.merge ? 1 : 0; pu[77] = mergeOn(h) && h.merge && h.tier ? 1 : 0; pf[78] = h.tierDepth
     pu[70] = h.on && h.fast && h.walkFuse ? 1 : 0 // WALK_FUSE
+    if (honey) { const x = layout.honey; pf.set([1, x.f, x.a, x.depth, x.x0, x.z0, x.q0, x.r0, x.W, x.H, (2 * x.a / x.f) ** 2, 0], 80) } else pf.fill(0, 80, 92)
     device.queue.writeBuffer(buffers.params, 0, pdata)
     wf.fill(0)
     lit.forEach((el, k) => wf.set([el.x, el.z, el.radius, el.half, el.heat, el.glow, el.halfZ, el.pot], k * 8))
@@ -2199,7 +2412,12 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     densBuf: buffers.F, densOffset: 7 * capacity * 4,
     massOffset: 6 * capacity * 4, // each particle's lava (Merge), for render.js to draw a merged one as its mass
     readMass: () => readBuffer('F', 6 * capacity * 4, n * 4, Float32Array),
-    step, read, readHybrid, readBuffer, nbCap, maxNeighbours: MAXN, buffers, nodes, dims: [cols, rows, layers], cell,
+    step, read, readHybrid, readBuffer,
+    // the honeycombs: firings to come (patterns.js: { t, cells, heat, life }, t in lava seconds; a cell
+    // under the ceiling's count is chilled), and the cells lit now (for the renderer's glow)
+    fire (list) { for (const f of [].concat(list)) queue.push({ ...f, t: f.t ?? heaterTime }); queue.sort((a, b) => a.t - b.t) },
+    get heaterTime () { return heaterTime },
+    litCells: () => lit.map(el => ({ x: el.x, z: el.z, glow: el.glow, row: el.pot < layout.nCeil ? 0 : 1 })), nbCap, maxNeighbours: MAXN, buffers, nodes, dims: [cols, rows, layers], cell,
     get time () { return time },
     destroy () { for (const b of Object.values(buffers)) b.destroy() }
   }

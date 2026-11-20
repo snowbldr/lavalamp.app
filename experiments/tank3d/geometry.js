@@ -121,7 +121,17 @@ export function buildGeometry (o, aspect) {
     const yC = yB + T
     const slope = T > 0 ? (R - Re) / T : 0
     const radiusAt = y => R - slope * Math.min(T, Math.max(0, yA - y, y - yB))
-    const planes = [NONE, NONE, plane([0, -1, 0], -yF), plane([0, 1, 0], yC), NONE, NONE]
+    // The honeycombs in the lamp profile (Robert: "In a real lamp the heater is at the bottom of the
+    // taper and the wax sits right on it"): the floor the sim keeps, the heating honeycomb's top, is Rise
+    // of the taper up from the frustum's end (1: at the straight part's bottom, Under spacings below the
+    // screen), the cooling honeycomb's the same down from the top's end; the cells hang from them into
+    // the frustums, and the frustum past the cells is out of the sim. With the frustum full the pool was
+    // about 80 spacings deep over the pots (927k particles at the defaults, against the plain cylinder's
+    // 190k) and the pots stopped throwing after the first blobs. Rise 0, or the pots: the ends, as before.
+    const rise = o.floor === 'honeycomb' && T > 0 ? Math.max(0, Math.min(1, o.rise ?? 1)) : 0
+    const yH = yF + rise * T
+    const yT = yC - rise * T
+    const planes = [NONE, NONE, plane([0, -1, 0], -yH), plane([0, 1, 0], yT), NONE, NONE]
     return {
       kind: 'cylinder', kindId: 1, Hs: Hc, refH: Hc, radius: R, height: Hc, dist: Dc, tv, aspect,
       endRadius: Re, taper: T, radiusAt, lamp: [yF, yC, Re, T],
@@ -132,9 +142,9 @@ export function buildGeometry (o, aspect) {
       // time 22, a sliver: the column 72 spacings deep packs under its own weight, the pots under it to
       // twice what they hold. With the fifth, Relax holds 0.09 to 0.10 from lava time 12 to 58 and FLIP
       // N RELAX 0.17 to 0.19 (the plain cylinder: 0.14 to 0.19)
-      hidden: (m + T) * 17.5 / 14.7,
-      planes, lines: [yF, 0, yC, 0], floorAt: () => yF, ceilAt: () => yC, floorMin: yF, ceilMax: yC,
-      box: { lo: [-R, yF, -R], hi: [R, yC, R] },
+      hidden: (m + T - (yH - yF)) * 17.5 / 14.7,
+      planes, lines: [yH, 0, yT, 0], floorAt: () => yH, ceilAt: () => yT, floorMin: yH, ceilMax: yT,
+      box: { lo: [-R, yH, -R], hi: [R, yT, R] },
       viewBox: { lo: [-R, yA, -R], hi: [R, yB, R] }, // the front view's field: the straight part, which the view never leaves
       span: Re, // the warm up front's reach
       depthSpan: 2 * R,

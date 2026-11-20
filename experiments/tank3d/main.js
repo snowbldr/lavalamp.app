@@ -15,6 +15,8 @@ import { createProfiler, AUTO_EVERY } from './profile.js'
 import { themes, readThemeLink } from './themes.js'
 import { buildGeometry, inView, SPACING } from './geometry.js'
 import { layoutPots, layoutGrid, layoutNoise, NOISE_DRAWS } from './pots.js'
+import { layoutHoney, HEX_DEFAULTS } from './hex.js'
+import { PATTERNS } from './patterns.js'
 
 const FRAME = 1 / 60
 const ROOM_DEFAULT = 1.1
@@ -39,6 +41,27 @@ const defaults = {
   taper: 0.33,
   taperEnd: 0.6,
   room: ROOM_DEFAULT,
+  // The floor and the ceiling (hex.js): the heating and the cooling honeycomb (Robert: "no more pots and
+  // bottles. geating honeycomb and cooling honeycomb"), or the pots and bottles (pots.js) as before, for A/B.
+  // The cells: Cell size spacings across the flats, Cell depth spacings deep, walls Cell wall thick; a
+  // firing lights a cell and its nearest Cluster - 1 (1, 3, 7, 19 the round ones) from Pattern
+  // (patterns.js), Pattern speed times its own rate (random: Groups a Period); Vary 0 lights each at
+  // the same heat for the same time, 1 draws them as the pots did; Heat reach how far up a lit cell's
+  // heat goes, of a cell. Chill cluster: the cooling honeycomb's. Rise (the lamp profile): the
+  // honeycombs Rise of the taper in from the frustums' ends (1 at the straight part, the frustums
+  // past them out of the sim). Cells: Peek draws the cells' walls, a lit one glowing.
+  floor: 'honeycomb',
+  cellSize: HEX_DEFAULTS.size,
+  cellDepth: HEX_DEFAULTS.depth,
+  cellWall: HEX_DEFAULTS.wall,
+  cluster: 7,
+  chillCluster: 7,
+  pattern: 'random',
+  patternSpeed: 1,
+  vary: 0,
+  cellReach: HEX_DEFAULTS.reach,
+  rise: 1,
+  cellView: true,
   round: false, // the pots revolved (round) instead of extruded
   // The pots and bottles: noise (pots.js layoutNoise; Robert: "the grid is too regular. we should make
   // it look more like random noise isntead of a grid"), count of them over the floor's x by z as blue
@@ -234,7 +257,9 @@ export async function start () {
     if (sim) sim.destroy()
     geo = buildGeometry(opts, aspect())
     const potGeo = { ...geo.potGeo, floorMin: geo.floorMin, ceilMax: geo.ceilMax, floorAt: geo.floorAt, ceilAt: geo.ceilAt }
-    const layout = opts.layout === 'random'
+    const layout = opts.floor === 'honeycomb'
+      ? layoutHoney(geo, { size: opts.cellSize, depth: opts.cellDepth, wall: opts.cellWall })
+      : opts.layout === 'random'
       ? layoutPots(potGeo, { seed: opts.seed, round: opts.round })
       : opts.layout === 'grid'
         ? layoutGrid(potGeo, { seed: opts.seed, round: opts.round, cols: opts.cols, rows: opts.rows, jitter: opts.jitter, capacity: opts.potLava })
@@ -423,6 +448,7 @@ export async function start () {
   openPanel.addEventListener('click', () => closePanel(false))
   document.body.append(openPanel)
   if (kept.closed) document.body.classList.add('nopanel')
+  const headings = {}
   const heading = text => {
     const h = document.createElement('div'); h.className = 'head'; h.textContent = text; h.title = 'Click to fold this group, shift click for all'
     h.addEventListener('click', e => {
@@ -432,6 +458,7 @@ export async function start () {
       keep(); fold()
     })
     panel.append(h)
+    headings[text] = h
   }
   heading('Container')
   select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() })
@@ -484,6 +511,24 @@ export async function start () {
   })
   boxRow.append(toggle('Round', 'round', rebuild, 'Pots and bottles revolved round instead of extruded'), toggle('Fit to view', 'fit', rebuild, 'The tank as the view\'s truncated pyramid, so no lava hides outside the view'), toggle('Peek', 'peek', () => { if (opts.peek) framePeek(); attachField(); showMode() }, 'Orbit outside the container to see its shape and the pots'), toggle('Pause', 'paused'), reroll, reset, share)
   panel.append(boxRow)
+  heading('Honeycomb')
+  select('Floor', 'floor', [['honeycomb', 'Honeycomb'], ['pots', 'Pots and bottles']], () => { rebuild(); showMode() })
+  controls.floor.row.title = 'The floor and the ceiling: the heating and the cooling honeycomb, every cell a well holding its own lava, lit alone or in clusters; or the pots and bottles as before (?floor=pots)'
+  slider('Cell size', 'cellSize', 3, 24, 0.5, rebuild, 'A cell across its flats, in particle spacings (its centre that far from its neighbours\'); bigger cells hold more and there are fewer (?cellSize=)')
+  slider('Cell depth', 'cellDepth', 1, 30, 0.5, rebuild, 'How deep each cell goes under the floor (and up over the ceiling), in particle spacings; it holds that much more lava (?cellDepth=)')
+  slider('Cell wall', 'cellWall', 0, 4, 0.25, rebuild, 'The walls between cells, thick in particle spacings; the inside is the cell less the wall (?cellWall=)')
+  slider('Cluster', 'cluster', 1, 19, 1, null, 'Cells lit together: a cell and its nearest neighbours, 1, 3 (three at a corner), 7 (a ring round it), 19 (two rings); one glob, its size going with the count (?cluster=)')
+  select('Pattern', 'pattern', PATTERNS, null)
+  controls.pattern.row.title = 'The firing schedule (?pattern=): random, a cell at random, Groups a Period (today\'s feel); spiral, the cells along a spiral out from the middle and back, so the globs rise as a trail; ring, the rings round the middle outward; wave, the columns across the floor left to right and back; chase, round the rim; off, none (window.tank3d.sim.fire alone). Each a list of { time, cells, heat, life } (patterns.js), so anything can drive it'
+  slider('Pattern speed', 'patternSpeed', 0.1, 4, 0.05, null, 'The pattern\'s own pace times this (spiral and chase one every 3 s, wave every 4 s, ring every 5 s; random: Groups a Period) (?patternSpeed=)')
+  slider('Vary', 'vary', 0, 1, 0.05, null, 'How much a firing\'s heat and burn are drawn at random: 0 each the same (the mean), 1 the pots\' draws, a third of Duration to it and 3/8 of the heat to it (?vary=)')
+  slider('Heat reach', 'cellReach', 0.25, 2, 0.05, null, 'How far up into the pool a lit cell\'s heat reaches, of a cell (the Gaussian\'s radius; the pots\' was their bulb\'s width): shorter, the glob more the cells\' own lava and its size more nearly the cluster\'s, but quieter: at 0.75 globs of 1.3k, 4.5k, 6.3k and 14.4k particles from 1, 3, 7 and 19 cells (a lone cell threw in 2 of 3) and the lamp profile in FLIP N RELAX threw a free piece in 5 of 15 looks; at 1, 1.5k, 6.0k, 7.1k, 17.5k and 10 of 16; at 0.5 a lone cell threw nothing (?cellReach=)')
+  slider('Chill cluster', 'chillCluster', 1, 19, 1, null, 'The cooling honeycomb: ceiling cells chilled together, at random, Drops a Period (?chillCluster=)')
+  slider('Rise', 'rise', 0, 1, 0.05, rebuild, 'The lamp profile: the honeycombs this share of the taper in from the frustums\' ends; 1 at the straight part, the cells hanging into the frustums and the rest of them out of the sim (the cheap one); 0 at the ends, the frustums full of lava (?rise=)')
+  const cellRow = document.createElement('div')
+  cellRow.className = 'modes'
+  cellRow.append(toggle('Show cells', 'cellView', null, 'Peek: the cells\' walls drawn over the lava at the floor and the ceiling, a lit cell glowing (?cellView=0 off)'))
+  panel.append(cellRow)
   heading('Pots')
   select('Layout', 'layout', [['noise', 'Noise'], ['grid', 'Grid'], ['random', 'Random (first)']], () => { rebuild(); showMode() })
   slider('Pots', 'count', 1, 80, 1, rebuild, 'Pots over the floor (and bottles over the ceiling); fewer are placed when they no longer fit')
@@ -498,8 +543,8 @@ export async function start () {
   select('Firing', 'firing', [['groups', 'Groups'], ['clocks', 'Clocks (each pot)']], showMode)
   slider('Period', 'period', 2, 60, 1, null, 'The 2D lamp\'s Heat: seconds the rates are counted over')
   slider('Duration', 'duration', 1, 40, 1, null, 'The 2D lamp\'s Burn: a firing lasts a third of it to it')
-  slider('Groups', 'groups', 0, 12, 0.25, null, 'Floor groups fired a period')
-  slider('Drops', 'drops', 0, 12, 0.25, null, 'Ceiling groups chilled a period')
+  slider('Groups', 'groups', 0, 12, 0.25, null, 'Floor groups fired a period (the honeycomb: Random\'s firings a period)')
+  slider('Drops', 'drops', 0, 12, 0.25, null, 'Ceiling groups chilled a period (the honeycomb: clusters of Chill cluster cells at random)')
   slider('Spread', 'spread', 0, 4, 0.05, null, 'A group\'s reach: the normal\'s deviation in grid cells (Noise: in about a pot\'s distance from its neighbour)')
   slider('Cap', 'cap', 1, 30, 1, null, 'The most pots in a group')
   slider('Chill', 'chill', 0, 4, 0.05, null, 'A chilled bottle\'s cooling, of a lit pot\'s heat')
@@ -612,11 +657,17 @@ export async function start () {
     for (const k of ['spin', 'room', 'taper', 'taperEnd', 'cylFov']) controls[k].row.style.display = opts.container === 'cylinder' ? '' : 'none'
     controls.fov.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     for (const k of ['band', 'bandBy', 'flip', 'iters', 'packing', 'suck', 'bandNear', 'potBulk', 'merge', 'mergeRatio', 'mergeDepth', 'mergeHeat', 'calm', 'calmSpeed', 'calmShear', 'calmThick', 'calmReach', 'calmLead', 'tier', 'tierDepth', 'walks', 'skin', 'bandIters']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
-    for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
-    for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
-    controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
-    for (const k of ['groups', 'drops', 'spread', 'cap', 'chill']) controls[k].row.style.display = opts.firing === 'groups' ? '' : 'none'
-    controls.pulses.row.style.display = opts.firing === 'clocks' ? '' : 'none'
+    const hx = opts.floor === 'honeycomb'
+    for (const k of ['cellSize', 'cellDepth', 'cellWall', 'cluster', 'pattern', 'patternSpeed', 'vary', 'cellReach', 'chillCluster', 'cellView']) controls[k].row.style.display = hx ? '' : 'none'
+    controls.rise.row.style.display = hx && opts.container === 'cylinder' ? '' : 'none'
+    headings.Pots.style.display = hx ? 'none' : ''
+    for (const k of ['layout', 'count', 'evenness', 'minGap', 'turn', 'cols', 'rows', 'jitter', 'potLava', 'round', 'firing', 'spread', 'cap', 'pulses']) controls[k].row.style.display = hx ? 'none' : ''
+    for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' && !hx ? '' : 'none'
+    for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' && !hx ? '' : 'none'
+    controls.potLava.row.style.display = opts.layout === 'random' || hx ? 'none' : ''
+    for (const k of ['groups', 'drops', 'chill']) controls[k].row.style.display = opts.firing === 'groups' || hx ? '' : 'none'
+    for (const k of ['spread', 'cap']) controls[k].row.style.display = opts.firing === 'groups' && !hx ? '' : 'none'
+    controls.pulses.row.style.display = opts.firing === 'clocks' && !hx ? '' : 'none'
     controls.profileBy.row.style.display = opts.profile ? '' : 'none'
     help.textContent = (opts.peek ? 'Peek: drag orbits, wheel zooms, shift drag cuts, right drag heats' : 'Drag: push the lava, right drag: heat') + ', H hides the panel'
   }
@@ -625,6 +676,12 @@ export async function start () {
     const caps = row => sim.layout.pots.filter(b => b.row === row && b.capacity).map(b => b.capacity)
     const range = a => a.length ? `, holding ${Math.round(Math.min(...a))} to ${Math.round(Math.max(...a))}` : ''
     const g = sim.layout.grid
+    if (sim.layout.kind === 'honeycomb') {
+      const L = sim.layout
+      const cap = list => list.length ? `, ${Math.round(Math.min(...list.map(c => c.capacity)))} to ${Math.round(Math.max(...list.map(c => c.capacity)))} each` : ''
+      countRow.textContent = `${sim.n.toLocaleString()} particles, ${sim.potParticles.toLocaleString()} in ${L.nFloor} floor cells${cap(L.floor)}, ${L.nCeil} ceiling cells (${L.floor.filter(c => c.rim).length} on the floor's rim)`
+      return
+    }
     countRow.textContent = `${sim.n.toLocaleString()} particles, ${sim.potParticles.toLocaleString()} in ${sim.layout.nFloor} floor pots${range(caps(1))}, ${sim.layout.nCeil} ceiling bottles${range(caps(0))}${g ? (g.kind === 'noise' ? `, noise of ${g.count}` : `, grid ${g.cols} by ${g.rows}`) : ''}${sim.layout.dropped ? `, ${sim.layout.dropped} left out (no room)` : ''}`
   }
 
@@ -643,12 +700,14 @@ export async function start () {
   showMode()
 
   // ---- loop
-  const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
+  const fireOpts = () => ({ reach: opts.cellReach, pattern: opts.pattern, speed: opts.patternSpeed, cluster: opts.cluster, chillCluster: opts.chillCluster, vary: opts.vary, mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, floor: opts.dropFloor, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
-  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, skipLevels: opts.skipLevels, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3] })
+  const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, skipLevels: opts.skipLevels, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3], honey: honeyView() })
+  // Show cells (render.js cellsOver): the lattice, the sim's lines and the lit cells, in Peek
+  const honeyView = () => opts.peek && opts.cellView && sim.layout.kind === 'honeycomb' ? { ...sim.layout.honey, lines: sim.geo.lines, lit: sim.litCells() } : null
   let last = performance.now()
   let frame = 0
   let running = true
