@@ -1413,7 +1413,7 @@ export const FIRE_DEFAULTS = {
 // s two sided, and fell to 11.8 one sided as the pool swelled.
 // Robert's first tune ("this is what's looking good so far, for FLIP N RELAX. Let's start here"): FLIP 0 (pure
 // PIC, a thick calm bulk), 8 sweeps, Packing 0.5; the pilot's were FLIP 0.5, 20 sweeps, Packing 0.1.
-export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'cell', potBulk: 0, merge: false, ratio: 8, mergeDepth: 1, mergeHeat: 0.05, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
+export const HYBRID_DEFAULTS = { restCell: 17.5, on: false, band: 1, flip: 0, iters: 8, packing: 0.5, suck: true, bandNear: 1, fast: true, bandBy: 'reach', potBulk: 1, merge: false, ratio: 8, mergeDepth: 1, mergeHeat: 0.05, liquid: 0.3, fullFrac: 0.5, omega: 1.5, gridConduct: 0.4 }
 const MERGE_RATIOS = [2, 4, 8]
 const ELEMENT_HEAT = [3, 8]
 const ELEMENT_LIFE = [5, 15]
