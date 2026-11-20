@@ -9,7 +9,7 @@
 // starts at a quarter of the screen's height (a blob a tenth of the height across has room for two
 // or three side by side in depth, a ring splash needs about that), with a knob from a sliver to the
 // full height.
-import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS, FIRE_DEFAULTS } from './sim.js'
+import { createSim, PHASES as SIM_PHASES, SIM_DEFAULTS, FIRE_DEFAULTS, HYBRID_DEFAULTS, HYBRID_PHASES } from './sim.js'
 import { createRenderer, RENDER_PHASES } from './render.js'
 import { themes, readThemeLink } from './themes.js'
 import { buildGeometry, inView, SPACING } from './geometry.js'
@@ -103,6 +103,17 @@ const defaults = {
   wall: 0.35,
   edge: 0.006,
   touch: 0.08, // the cut's radius, of the height
+  // Sim: relax (the 2D lamp's double density relaxation for every particle) or flip, FLIP N RELAX
+  // (Robert: "could we build a hybrid? we call it FLIP N RELAX"): a grid for the bulk, the relaxation
+  // for the surface band (sim.js). Its knobs, sim.js HYBRID_DEFAULTS (Robert: "even if we have to
+  // re-tune the physics. fine by me, tuning lava lamps is one of my favorite past times").
+  sim: 'relax',
+  band: HYBRID_DEFAULTS.band,
+  flip: HYBRID_DEFAULTS.flip,
+  iters: HYBRID_DEFAULTS.iters,
+  packing: HYBRID_DEFAULTS.packing,
+  suck: HYBRID_DEFAULTS.suck, // Packing both ways in the bulk (pulls a thin cell back together) or only out of a crowded one
+  bandNear: HYBRID_DEFAULTS.bandNear,
   paused: false
 }
 
@@ -274,7 +285,7 @@ export async function start () {
       if (String(value) === String(opts[key])) o.selected = true
       s.append(o)
     }
-    s.addEventListener('change', () => { opts[key] = typeof opts[key] === 'number' ? Number(s.value) : s.value; onChange && onChange() })
+    s.addEventListener('change', () => { opts[key] = typeof opts[key] === 'number' ? Number(s.value) : typeof opts[key] === 'boolean' ? s.value === 'true' : s.value; onChange && onChange() })
     row.append(name, s)
     panel.append(row)
     controls[key] = { row, set: () => { s.value = String(opts[key]) } }
@@ -384,11 +395,20 @@ export async function start () {
   slider('Glass', 'glass', 0, 3, 0.05, null, 'The glass particles\' push (wallNear); 0 is the clamp alone')
   slider('Speed', 'pace', 0, 2, 0.05)
   slider('Touch', 'touch', 0.02, 0.25, 0.005)
+  heading('FLIP N RELAX')
+  select('Sim', 'sim', [['relax', 'Relax'], ['flip', 'FLIP N RELAX']], () => showMode())
+  slider('Band', 'band', 1, 3, 1, null, 'The surface band, in grid cells (2.45 spacings each): a particle is bulk (moved by the grid) only when every cell this far round its own is full; the rest relax as in Relax. Wider: more relaxed, slower')
+  slider('FLIP', 'flip', 0, 1, 0.01, null, 'The bulk\'s FLIP share: 1 keeps each particle\'s own velocity (lively, splashy), 0 takes the grid\'s (PIC, thick and calm)')
+  slider('Iterations', 'iters', 0, 80, 1, null, 'Pressure sweeps a step (red black); fewer: cheaper and squashier')
+  slider('Packing', 'packing', 0, 0.5, 0.01, null, 'The share of a cell\'s crowding the grid pushes out a step, holding the bulk at Relax\'s packing (17.5 particles a cell)')
+  select('Pull', 'suck', [[true, 'both ways'], [false, 'out only']], null)
+  slider('Band near', 'bandNear', 0.25, 2, 0.05, null, 'The band\'s near pressure, of Relax\'s: the stickiness and the beading of the surface')
   const help = document.querySelector('#help')
   function showMode () {
     controls.depth.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.fit.row.style.display = opts.container === 'cylinder' ? 'none' : ''
     controls.spin.row.style.display = opts.container === 'cylinder' ? '' : 'none'
+    for (const k of ['band', 'flip', 'iters', 'packing', 'suck', 'bandNear']) controls[k].row.style.display = opts.sim === 'flip' ? '' : 'none'
     for (const k of ['cols', 'rows', 'jitter']) controls[k].row.style.display = opts.layout === 'grid' ? '' : 'none'
     for (const k of ['count', 'evenness', 'minGap', 'turn']) controls[k].row.style.display = opts.layout === 'noise' ? '' : 'none'
     controls.potLava.row.style.display = opts.layout === 'random' ? 'none' : ''
@@ -420,7 +440,7 @@ export async function start () {
 
   // ---- loop
   const fireOpts = () => ({ mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts() })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear } })
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, smooth: opts.blur, blend: opts.blend })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth })
@@ -483,6 +503,7 @@ export async function start () {
         const q = new BigInt64Array(readBuf.getMappedRange())
         PHASES.forEach((p, k) => {
           if (!simTimed && SIM_PHASES.includes(p)) return
+          if (opts.sim !== 'flip' && HYBRID_PHASES.includes(p)) { timing.pass[p] = 0; return }
           const ms = Number(q[2 * k + 1] - q[2 * k]) / 1e6
           if (ms >= 0 && ms < 1000) timing.pass[p] = timing.pass[p] * 0.9 + ms * 0.1
         })
@@ -723,7 +744,7 @@ export async function start () {
     if (canTime) {
       await readBuf.mapAsync(GPUMapMode.READ)
       const q = new BigInt64Array(readBuf.getMappedRange())
-      for (const p of SIM_PHASES) { const kq = PHASES.indexOf(p); row['step.' + p] = +(Number(q[2 * kq + 1] - q[2 * kq]) / 1e6).toFixed(2) }
+      for (const p of SIM_PHASES) { const kq = PHASES.indexOf(p); row['step.' + p] = opts.sim !== 'flip' && HYBRID_PHASES.includes(p) ? 0 : +(Number(q[2 * kq + 1] - q[2 * kq]) / 1e6).toFixed(2) }
       readBuf.unmap()
     }
     row.fieldBuild = await time((e, m) => { for (let j = 0; j < m; j++) renderer.buildField(e, look) })
@@ -792,14 +813,15 @@ export async function start () {
   }
 
   // Lava time as fast as the GPU goes, no drawing (for measuring with the page out of sight): the
-  // loop held, 30 steps a submission.
-  async function advance (seconds) {
+  // loop held, 30 steps a submission (touchAt: lava time to a list of touches, for a scripted cut,
+  // one step a submission then).
+  async function advance (seconds, touchAt = null) {
     const keep = running
     running = false
     const end = sim.time + seconds
     while (sim.time < end) {
       const enc = device.createCommandEncoder()
-      for (let k = 0; k < 30; k++) sim.step(enc, FRAME, simOpts(), [])
+      for (let k = 0; k < (touchAt ? 1 : 30); k++) sim.step(enc, FRAME, simOpts(), touchAt ? touchAt(sim.time) : [])
       device.queue.submit([enc.finish()])
       await device.queue.onSubmittedWorkDone()
     }
