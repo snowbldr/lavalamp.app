@@ -168,6 +168,7 @@ const DEBUG_VIEWS = {
   total: [2, 'march total', 'March steps a pixel, every kind summed (skips, fine, bisection, Anti-alias):', 128],
   paths: [3, 'paths', 'Paths a pixel took. Red: Round droplets\' cubic. Green: Anti-alias\'s chord (every hit). Blue: Anti-alias\'s peak (a ray that passed near lava). Bright: an edge blended there. Grey: the lava\'s brightness.'],
   splat: [4, 'splat load', 'The splat\'s most writes into one voxel along the ray (particles whose kernel reaches it; each write is four atomics):', 48],
+  hidden: [0, 'hidden pieces', ''], // not a march counter: rings over the lamp, main.js hiddenScan
   band: [5, 'band and bulk', 'The sim\'s classes as the lava\'s colour, shaded from the unblurred field. Red: band (relaxed). Blue: bulk (moved by the grid, FLIP N RELAX only). Green: merged (Merge). Relax: all band.']
 }
 
@@ -456,13 +457,18 @@ export async function start () {
   slider('Skip levels', 'skipLevels', 1, 3, 1, null, 'The march crosses empty water in blocks of up to 4 voxels (1, the old way), 8 (2) or 16 (3): fewer steps for a ray through nothing; the picture the same (?skipLevels=)')
   select('Profile by', 'profileBy', [['dispatch', 'dispatch'], ['pass', 'pass']])
   select('Debug view', 'debug', Object.entries(DEBUG_VIEWS).map(([k, v]) => [k, v[1]]), () => showDebug())
-  controls.debug.row.title = 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat or band): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles. Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()'
+  controls.debug.row.title = 'Work counters drawn in place of the lava, a GPU pprof of a kind (?debug=steps, total, paths, splat, band or hidden): march steps a pixel by kind, the total, which pixels take Round droplets\' cubic and Anti-alias\'s paths, the splat\'s writes per voxel along the ray, the sim\'s band, bulk and merged particles; hidden pieces, a ring round every small free piece of lava the sim has that the picture does not show (window.tank3d.hiddenScan()). Off: the plain pipelines, nothing counted. Numbers: window.tank3d.debugStats()'
   const legend = document.createElement('div')
   Object.assign(legend.style, { position: 'fixed', right: '12px', bottom: '12px', maxWidth: 'min(420px, calc(100vw - 24px))', font: '11px ui-monospace, monospace', color: 'rgba(236, 236, 236, 0.9)', background: 'rgba(0, 0, 0, 0.6)', padding: '6px 8px', borderRadius: '6px', pointerEvents: 'none', display: 'none', whiteSpace: 'normal' })
   document.body.append(legend)
+  // the Debug view hidden's rings and its last scan (hiddenScan, drawHidden)
+  const hiddenOverlay = { canvas: null, last: null, busy: false, at: 0 }
   function showDebug () {
     const v = DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off
-    legend.style.display = v[0] ? '' : 'none'
+    legend.style.display = v[0] || opts.debug === 'hidden' ? '' : 'none'
+    legend.style.whiteSpace = 'normal'
+    if (hiddenOverlay.canvas || opts.debug === 'hidden') drawHidden(hiddenOverlay.last)
+    if (opts.debug === 'hidden' && !hiddenOverlay.last) legend.textContent = 'Debug view: hidden pieces. Scanning once a second (the lamp held for each scan)...'
     if (!v[0]) return
     legend.textContent = 'Debug view: ' + v[2]
     if (v[3]) {
@@ -622,6 +628,11 @@ export async function start () {
     if (draw) auto.frames++
     if (now - auto.since >= 1000) autoTick(now)
     if (frame % 10 === 0) showReadout()
+    // Debug view hidden: a scan a second at most, one at a time
+    if (opts.debug === 'hidden' && draw && !hiddenOverlay.busy && now - hiddenOverlay.at > 1000) {
+      hiddenOverlay.busy = true
+      hiddenScan().then(r => { hiddenOverlay.last = r; drawHidden(r) }, e => console.error('tank3d hidden', e)).finally(() => { hiddenOverlay.busy = false; hiddenOverlay.at = performance.now() })
+    }
     if (!hiddenBusy && now - lastHidden > 2000) {
       lastHidden = now
       hiddenBusy = true
@@ -1257,7 +1268,279 @@ export async function start () {
     }
   }
 
+  // ---- Hidden pieces (Debug view hidden). Robert: "violently cut up a hot blob and watch the small
+  // particles disappear and reaapper as they recombine." Every free piece of the lava the sim has
+  // (particles joined within 1.5 spacings, as piecesOf) under maxN particles, and whether the picture
+  // shows it: the frame drawn as the lamp draws it, then again with those pieces' particles taken out of
+  // the field (moved under the world for the one draw, put back after, the loop held throughout), and the
+  // pixels that changed counted inside each piece's footprint on the screen (a disc round each of its
+  // particles, a bead's radius and a pixel). Judged by the whole footprint, not one pixel:
+  // - hidden: under minPx pixels changed. Then the ray to it is walked through the field (read back): if
+  //   the field reaches the iso in front of it, it is behind other lava and rightly not seen (behind);
+  //   else the renderer did not draw it (a miss, what Robert saw).
+  // - faint: drawn, but over under a third of a bead's area (a speck, a sliver).
+  // - unjudged: a footprint mostly taken by nearer pieces; and a piece within 4 px of the screen's edge is
+  //   left out.
+  // Nothing here runs unless asked (Debug view hidden, or window.tank3d.hiddenScan()), and it changes no
+  // pipeline. alpha: where the draw puts each particle between its last two steps (the loop's due).
+  const HIDDEN_SIZES = [[1, 1], [2, 3], [4, 9], [10, 29], [30, 99], [100, 299]]
+  function smallPieces (p, n, mass, maxN) {
+    const link = 1.5 * SPACING
+    const free = []
+    for (let i = 0; i < n; i++) {
+      const y = p[4 * i + 1]; const z = p[4 * i + 2]
+      if (y < geo.floorAt(z) - 0.5 || y > geo.ceilAt(z) + 0.5) continue
+      if (!(mass[i] > 0)) continue
+      free.push(i)
+    }
+    const parent = new Int32Array(free.length).map((_, k) => k)
+    const find = k => { while (parent[k] !== k) { parent[k] = parent[parent[k]]; k = parent[k] } return k }
+    const cells = new Map()
+    const key = (a, b, c) => (a + 1024) * 4194304 + (b + 1024) * 2048 + (c + 1024)
+    const cellOf = i => [Math.floor(p[4 * i] / link), Math.floor(p[4 * i + 1] / link), Math.floor(p[4 * i + 2] / link)]
+    free.forEach((i, k) => { const kk = key(...cellOf(i)); let l = cells.get(kk); if (!l) cells.set(kk, l = []); l.push(k) })
+    const l2 = link * link
+    free.forEach((i, k) => {
+      const c = cellOf(i)
+      for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
+        const list = cells.get(key(c[0] + a, c[1] + b, c[2] + d))
+        if (!list) continue
+        for (const m of list) {
+          if (m <= k) continue
+          const j = free[m]
+          const dx = p[4 * i] - p[4 * j]; const dy = p[4 * i + 1] - p[4 * j + 1]; const dz = p[4 * i + 2] - p[4 * j + 2]
+          if (dx * dx + dy * dy + dz * dz < l2) { const ra = find(k); const rb = find(m); if (ra !== rb) parent[ra] = rb }
+        }
+      }
+    })
+    const groups = new Map()
+    free.forEach((i, k) => { const r = find(k); let g = groups.get(r); if (!g) groups.set(r, g = []); g.push(i) })
+    const out = []
+    for (const g of groups.values()) if (g.length < maxN) out.push(g)
+    return out
+  }
+  async function hiddenScan ({ maxN = 300, thresh = 12, minPx = 3, alpha = 1, peaks = false } = {}) {
+    const keep = running
+    running = false
+    await device.queue.onSubmittedWorkDone()
+    const t0 = performance.now()
+    const s = sim
+    try {
+      const n = s.n
+      const p = await s.read()
+      const prev = await s.read(s.prevOffset)
+      const dens = await s.readBuffer('F', s.densOffset, n * 4, Float32Array) // the density the splat's beads read
+      const mass = await s.readMass()
+      const pieces = smallPieces(p, n, mass, maxN)
+      // the rest of the free lava, hashed by 4 spacing cells, for each piece's distance to big lava (Round
+      // droplets' gate turns its cubic off near big lava)
+      const inSmall = new Uint8Array(n)
+      for (const g of pieces) for (const i of g) inSmall[i] = 1
+      const CELL = 4 * SPACING
+      const bigCells = new Map()
+      const ckey = (a, b, d) => (a + 1024) * 4194304 + (b + 1024) * 2048 + (d + 1024)
+      for (let i = 0; i < n; i++) {
+        if (inSmall[i] || !(mass[i] > 0)) continue
+        const y = p[4 * i + 1]; const z = p[4 * i + 2]
+        if (y < geo.floorAt(z) - 0.5 || y > geo.ceilAt(z) + 0.5) continue
+        const k = ckey(Math.floor(p[4 * i] / CELL), Math.floor(y / CELL), Math.floor(z / CELL))
+        let l = bigCells.get(k); if (!l) bigCells.set(k, l = []); l.push(i)
+      }
+      const nearBig = i => {
+        const c0 = [0, 1, 2].map(j => Math.floor(p[4 * i + j] / CELL))
+        let best = Infinity
+        for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
+          const l = bigCells.get(ckey(c0[0] + a, c0[1] + b, c0[2] + d)); if (!l) continue
+          for (const j of l) best = Math.min(best, Math.hypot(p[4 * i] - p[4 * j], p[4 * i + 1] - p[4 * j + 1], p[4 * i + 2] - p[4 * j + 2]))
+        }
+        return best / SPACING
+      }
+      const c = camera()
+      const w = canvas.width; const h = canvas.height
+      const g = s.gravity * opts.gravity
+      const D = geo.depthSpan || geo.depth || 1
+      // canvas pixels, and a bead's radius there (half a spacing)
+      const proj = q => {
+        const r = [q[0] - c.pos[0], q[1] - c.pos[1], q[2] - c.pos[2]]
+        const z = r[0] * c.fwd[0] + r[1] * c.fwd[1] + r[2] * c.fwd[2]
+        if (z <= 1e-3) return null
+        const x = r[0] * c.right[0] + r[1] * c.right[1] + r[2] * c.right[2]
+        const y = r[0] * c.up[0] + r[1] * c.up[1] + r[2] * c.up[2]
+        const uu = x / (z * c.tanHalf * c.aspect)
+        const vv = (y / z - (c.shift || 0)) / c.tanHalf
+        return [(uu + 1) / 2 * w, (1 - vv) / 2 * h, 0.5 * SPACING / (z * c.tanHalf) * h / 2]
+      }
+      // where the draw puts a particle: between where it was before the last step and where it is, by alpha
+      const drawnAt = i => [0, 1, 2].map(j => prev[4 * i + j] + (p[4 * i + j] - prev[4 * i + j]) * alpha)
+      const info = pieces.map(members => {
+        let x = 0, y = 0, z = 0, T = 0, mx = 0, dmin = Infinity, near = Infinity
+        for (const i of members) {
+          near = Math.min(near, nearBig(i))
+          const q3 = drawnAt(i)
+          x += q3[0]; y += q3[1]; z += q3[2]; T += p[4 * i + 3]
+          mx = Math.max(mx, Math.hypot(p[4 * i] - prev[4 * i], p[4 * i + 1] - prev[4 * i + 1], p[4 * i + 2] - prev[4 * i + 2]) / FRAME / SPACING)
+          dmin = Math.min(dmin, dens[i])
+        }
+        const k = members.length
+        const mid = [x / k, y / k, z / k]
+        const sc = proj(mid)
+        // a bead's area on the screen for k particles (half a spacing times the cube root of k, the radius)
+        const rp = sc ? sc[2] * Math.cbrt(k) : 0
+        return { members, n: k, mid, near, expect: Math.PI * rp * rp, heat: T / k / (2 * g), speed: mx, dens: dmin, depth: (mid[2] - (geo.box ? geo.box.lo[2] : 0)) / D, sx: sc ? sc[0] : -1, sy: sc ? sc[1] : -1, inView: !!sc && inView(c, mid), foot: 0, changed: 0 }
+      }).filter(q => q.inView && q.sx >= 4 && q.sy >= 4 && q.sx <= w - 4 && q.sy <= h - 4)
+      const out = { time: +s.time.toFixed(2), pieces: info.length, hidden: 0, misses: 0, behind: 0, faint: 0, unjudged: 0, list: info }
+      if (!info.length) { out.ms = Math.round(performance.now() - t0); return out }
+      // the frame as drawn, then without the pieces
+      const bpr = Math.ceil(w * 4 / 256) * 256
+      const draw = async () => {
+        const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC })
+        const buf = device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+        const enc = device.createCommandEncoder()
+        renderer.buildField(enc, fieldLook(alpha))
+        renderer.drawView(enc, tex.createView(), c, viewOpts(), geo, null, screenSize())
+        enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [w, h])
+        device.queue.submit([enc.finish()])
+        await buf.mapAsync(GPUMapMode.READ)
+        const px = new Uint8Array(buf.getMappedRange().slice(0))
+        buf.unmap(); buf.destroy(); tex.destroy()
+        return px
+      }
+      const A = await draw()
+      // peaks: each piece's highest voxel of the field within a voxel of its particles
+      if (peaks) {
+        const fa = await renderer.readField()
+        for (const q of info) {
+          let m = 0
+          for (const i of q.members) {
+            const gv = drawnAt(i).map((v, j) => Math.round((v - fa.origin[j]) / fa.vox - 0.5))
+            for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
+              const x = gv[0] + a; const y = gv[1] + b; const z = gv[2] + d
+              if (x < 0 || y < 0 || z < 0 || x >= fa.rx || y >= fa.ry || z >= fa.rz) continue
+              m = Math.max(m, fa.data[x + fa.rx * (y + fa.ry * z)])
+            }
+          }
+          q.peak = m
+        }
+      }
+      // the positions and where each was before the last step (the draw mixes the two by alpha), kept and put back
+      const prevAt = s.prevOffset
+      const keepPos = device.createBuffer({ size: 2 * n * 16, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+      { const e = device.createCommandEncoder(); e.copyBufferToBuffer(s.posBuf, 0, keepPos, 0, n * 16); e.copyBufferToBuffer(s.posBuf, prevAt, keepPos, n * 16, n * 16); device.queue.submit([e.finish()]) }
+      const gone = p.slice(0, n * 4)
+      const goneP = prev.slice(0, n * 4)
+      for (const q of info) for (const i of q.members) { gone[4 * i] = goneP[4 * i] = 0; gone[4 * i + 1] = goneP[4 * i + 1] = -1e7; gone[4 * i + 2] = goneP[4 * i + 2] = 0 }
+      device.queue.writeBuffer(s.posBuf, 0, gone)
+      device.queue.writeBuffer(s.posBuf, prevAt, goneP)
+      let B
+      try { B = await draw() } finally {
+        const e = device.createCommandEncoder(); e.copyBufferToBuffer(keepPos, 0, s.posBuf, 0, n * 16); e.copyBufferToBuffer(keepPos, n * 16, s.posBuf, prevAt, n * 16); device.queue.submit([e.finish()])
+        await device.queue.onSubmittedWorkDone(); keepPos.destroy()
+      }
+      // footprints, nearest piece first where two overlap
+      const label = new Int32Array(w * h).fill(-1)
+      const order = info.map((q, k) => k).sort((a, b) => info[a].mid[2] - info[b].mid[2])
+      for (const k of order) for (const i of info[k].members) {
+        const sc = proj(drawnAt(i))
+        if (!sc) continue
+        const r = Math.max(2, sc[2]) + 1
+        const x0 = Math.max(0, Math.floor(sc[0] - r)); const x1 = Math.min(w - 1, Math.ceil(sc[0] + r))
+        const y0 = Math.max(0, Math.floor(sc[1] - r)); const y1 = Math.min(h - 1, Math.ceil(sc[1] + r))
+        for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
+          if ((xx - sc[0]) ** 2 + (yy - sc[1]) ** 2 > r * r) continue
+          const a = yy * w + xx
+          if (label[a] < 0) label[a] = k
+        }
+      }
+      for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+        const k = label[yy * w + xx]
+        if (k < 0) continue
+        const q = info[k]
+        const o = yy * bpr + xx * 4
+        q.foot++
+        if (Math.max(Math.abs(A[o] - B[o]), Math.abs(A[o + 1] - B[o + 1]), Math.abs(A[o + 2] - B[o + 2])) > thresh) q.changed++
+      }
+      for (const q of info) {
+        q.unjudged = q.foot < 0.3 * q.expect
+        q.hidden = !q.unjudged && q.changed < minPx
+        q.faint = !q.unjudged && !q.hidden && q.changed < 0.35 * q.expect
+      }
+      // the hidden: lava in front of each? The field without the pieces (the last draw's), trilinear as the
+      // march cuts it, on the ray from the glass to 1.5 spacings in front of the piece
+      if (info.some(q => q.hidden)) {
+        const fld = await renderer.readField()
+        const fieldAt = (x, y, z) => {
+          const gx = (x - fld.origin[0]) / fld.vox - 0.5; const gy = (y - fld.origin[1]) / fld.vox - 0.5; const gz = (z - fld.origin[2]) / fld.vox - 0.5
+          const i0 = Math.floor(gx); const j0 = Math.floor(gy); const k0 = Math.floor(gz)
+          let v = 0
+          for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let d = 0; d < 2; d++) {
+            const i = Math.min(fld.rx - 1, Math.max(0, i0 + a)); const j = Math.min(fld.ry - 1, Math.max(0, j0 + b)); const k = Math.min(fld.rz - 1, Math.max(0, k0 + d))
+            v += (a ? gx - i0 : 1 - gx + i0) * (b ? gy - j0 : 1 - gy + j0) * (d ? gz - k0 : 1 - gz + k0) * fld.data[i + fld.rx * (j + fld.ry * k)]
+          }
+          return v
+        }
+        for (const q of info) {
+          if (!q.hidden) continue
+          const dv = [0, 1, 2].map(j => q.mid[j] - c.pos[j]); const L = Math.hypot(...dv); const u3 = dv.map(x => x / L)
+          const s0 = geo.kind === 'cylinder' ? 0 : Math.max(0, -c.pos[2] / u3[2])
+          let m = 0
+          for (let tt = s0; tt < L - 1.5 * SPACING; tt += fld.vox * 0.5) m = Math.max(m, fieldAt(c.pos[0] + u3[0] * tt, c.pos[1] + u3[1] * tt, c.pos[2] + u3[2] * tt))
+          q.behind = m >= opts.iso
+        }
+      }
+      for (const q of info) {
+        if (q.unjudged) out.unjudged++
+        else if (q.hidden) { out.hidden++; if (q.behind) out.behind++; else out.misses++ } else if (q.faint) out.faint++
+      }
+      // misses / pieces by size, heat, speed, distance to big lava and depth; each bin [pieces, misses, behind, faint]
+      const tally = (fn, bins) => {
+        const t = {}
+        for (const b of bins) t[b] = [0, 0, 0, 0]
+        for (const q of info) { if (q.unjudged) continue; const b = fn(q); if (!(b in t)) continue; t[b][0]++; if (q.hidden) t[b][q.behind ? 2 : 1]++; else if (q.faint) t[b][3]++ }
+        return t
+      }
+      out.bySize = tally(q => { const r = HIDDEN_SIZES.find(([a, b]) => q.n >= a && q.n <= b); return `${r[0]}-${r[1]}` }, HIDDEN_SIZES.map(([a, b]) => `${a}-${b}`))
+      out.byHeat = tally(q => q.heat < 0.25 ? 'cold' : q.heat < 0.5 ? 'cool' : q.heat < 0.75 ? 'warm' : 'hot', ['cold', 'cool', 'warm', 'hot'])
+      out.bySpeed = tally(q => q.speed < 5 ? '<5' : q.speed < 20 ? '5-20' : q.speed < 60 ? '20-60' : '60+', ['<5', '5-20', '20-60', '60+'])
+      out.byNear = tally(q => q.near < 2 ? '<2' : q.near < 4 ? '2-4' : q.near < 8 ? '4-8' : '8+', ['<2', '2-4', '4-8', '8+'])
+      out.byDepth = tally(q => q.depth < 1 / 3 ? 'front' : q.depth < 2 / 3 ? 'middle' : 'back', ['front', 'middle', 'back'])
+      out.ms = Math.round(performance.now() - t0)
+      return out
+    } finally {
+      if (keep) { running = true; last = performance.now(); nextFrame() }
+    }
+  }
+  // the Debug view's rings, over the lamp where each piece was at the scan: red a miss (the sim has it,
+  // nothing is in front of it, the picture lacks it), orange hidden behind other lava, yellow faint, faint
+  // green drawn; and the counts in the legend
+  function drawHidden (r) {
+    let cv = hiddenOverlay.canvas
+    if (!cv) {
+      cv = hiddenOverlay.canvas = document.createElement('canvas')
+      Object.assign(cv.style, { position: 'fixed', inset: '0', width: '100vw', height: '100vh', pointerEvents: 'none' })
+      document.body.insertBefore(cv, document.querySelector('#help'))
+    }
+    cv.style.display = opts.debug === 'hidden' ? '' : 'none'
+    if (opts.debug !== 'hidden') return
+    cv.width = canvas.width; cv.height = canvas.height
+    const g = cv.getContext('2d')
+    g.clearRect(0, 0, cv.width, cv.height)
+    if (!r || !r.list) return
+    for (const q of r.list) {
+      if (q.unjudged) continue
+      g.beginPath(); g.arc(q.sx, q.sy, 10 + 2 * Math.cbrt(q.n), 0, 2 * Math.PI)
+      const [colour, width] = q.hidden ? (q.behind ? ['rgba(255, 150, 40, 0.9)', 2] : ['rgba(255, 30, 30, 1)', 3]) : q.faint ? ['rgba(255, 235, 60, 0.9)', 2] : ['rgba(60, 255, 120, 0.35)', 1]
+      g.strokeStyle = colour; g.lineWidth = width
+      g.stroke()
+    }
+    const row = (name, t) => `${name}: ` + Object.entries(t || {}).map(([k, v]) => `${k} ${v[1]}/${v[0]}`).join(', ')
+    legend.textContent = 'Debug view: hidden pieces, scanned once a second (the lamp held for each scan). Rings: red, a miss (a free piece the sim has, nothing in front of it, not in the picture); orange, behind other lava; yellow, faint (under a third of a bead\'s area); faint green, drawn.\n' +
+      `lava time ${r.time} s: ${r.pieces} pieces under 300 particles in view, ${r.misses} missed, ${r.behind} behind lava, ${r.faint} faint${r.unjudged ? `, ${r.unjudged} not judged (overlapping)` : ''}; scan ${r.ms} ms. Misses / pieces:\n` +
+      [row('size', r.bySize), row('heat', r.byHeat), row('speed, spacings a second', r.bySpeed), row('spacings from big lava', r.byNear), row('depth', r.byDepth)].join('\n')
+    legend.style.whiteSpace = 'pre-wrap'
+  }
+
   window.tank3d = {
+    hiddenScan,
     advance,
     debugStats,
     capture,
