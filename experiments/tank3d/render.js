@@ -591,6 +591,12 @@ fn dropAt(g: vec3f, v: f32) -> f32 {
 }
 // a block is skipped under the iso, or where a droplet may be, under it less 0.1: the cubic overshoots
 // its voxels by a little (a lone bead's 0.495 to 0.57). Only there, so a big blob's rays are as before.
+// The margin holds for the smallest piece: a lone bead's highest voxel is 0.466 at its worst (the
+// particle at a voxel's corner; 0.62 at a centre, Blob size 1.7, Detail medium, Droplets 1), over the
+// 0.4 a block needs to be skipped, here and by Skip levels' 8 and 16 voxel blocks. Under the iso
+// itself (1.3% of a lone bead's places), it is drawn by the cubic only, so near big lava, where the
+// gate shuts the cubic off, such a bead is not drawn until it moves (2 of 84 lone bead sightings after
+// slices, 2026-11-19).
 fn skip(cv: vec3i, iso: f32, drops: bool) -> bool {
   let m = textureLoad(coarseT, cv, 0).x;
   if (m >= iso) { return false; }

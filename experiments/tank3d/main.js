@@ -1136,7 +1136,10 @@ export async function start () {
       pixels: px, hitShare: +(st[1] / px).toFixed(3),
       stepsMean: per(st[2]), stepsP50: pct(16, 1024, 0.5), stepsP95: pct(16, 1024, 0.95), stepsP99: pct(16, 1024, 0.99),
       skipsMean: per(st[3]), skipsP95: pct(1040, 256, 0.95), fineMean: per(st[4]), fineP95: pct(1296, 256, 0.95), bisectMean: per(st[5]), aaMean: per(st[6]), shadesMean: per(st[7]),
-      cubicShare: +(st[8] / px).toFixed(4), chordShare: +(st[9] / px).toFixed(4), peakShare: +(st[10] / px).toFixed(4), edgeShare: +(st[11] / px).toFixed(4)
+      cubicShare: +(st[8] / px).toFixed(4), chordShare: +(st[9] / px).toFixed(4), peakShare: +(st[10] / px).toFixed(4), edgeShare: +(st[11] / px).toFixed(4),
+      // the same as pixels: a few droplets are a few hundred of a million pixels, which the shares
+      // round to 0 (the Round droplets path drew 15,901 pixels after a pool slice, a share of 0.0048)
+      cubicPixels: st[8], chordPixels: st[9], peakPixels: st[10], edgePixels: st[11]
     }
     // the field: a voxel's 3 by 3 by 3 min and max against the iso, and its depth inside (6 neighbour erosions survived, to 8)
     const { rx, ry, rz } = r
