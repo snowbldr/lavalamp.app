@@ -23,10 +23,25 @@
 // With the GPU shared, every pass's timestamps take in the other program's work between them: the
 // least is then the nearest to a pass's own cost, and only ratios in one load hold.
 //
+// RENDER_BEGIN. A render pass's begin stamp is not its start. Measured on the M3 Pro (main.js
+// aloneTimes): a march alone in its submission read 0.85 to 0.92 ms; the same march after the field
+// build in one submission read 3.41 to 4.19, the splat, the field and the march together; four marches
+// in one submission read 3.41, 4.46, 5.37, 6.42, each from the submission's start. So the begin stamp is
+// written when the pass is begun on the GPU, ahead of the work before it it waits for (a full screen
+// triangle's vertices wait for nothing), and only the end stamp is when the pass is done. The first
+// readout's march row (3.21 ms, 3 to 4.7 later) was the field build and the march, and passes summed
+// came out over the frame span. Work still runs in order, so a render pass is now timed from the end
+// of the timed pass before it in the frame, or its own begin if later: the march's row then read 0.92
+// ms live against 0.92 alone, and passes summed 4.63 against a 4.64 frame span. That holds only with
+// the work before it timed (every frame Profile times is; Handicap's extra untimed draws are counted
+// in the timed one's march). Compute passes were never affected: their rows agreed with saturated
+// timing, and they are taken as written.
+//
 // Auto quality reads the same numbers. With Profile off and Auto on, one frame in AUTO_EVERY is timed,
 // by pass, for it (cheaper than before, when every frame was).
 
 const MAX_PASSES = 2048 // a frame's timed passes (the query set holds two timestamps each)
+const ALONE_MAX = 16 // the most submissions, and passes in one, an alone sample takes
 const RING = 3
 const KEEP = 600 // samples kept a row
 export const AUTO_EVERY = 4
@@ -49,11 +64,13 @@ export function createProfiler (device, canTime) {
   }
 
   // The timestamps for a pass named name (spread into its descriptor), or none when this frame is not timed.
-  function stamp (name) {
+  // render: a render pass (its begin stamp is early: RENDER_BEGIN)
+  function stamp (name, render = false) {
     if (!cur) return {}
     if (cur.names.length >= MAX_PASSES) { cur.overflow = true; return {} }
     const k = cur.names.length
     cur.names.push(name)
+    cur.render.push(render)
     return { timestampWrites: { querySet, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } }
   }
   const api = {
@@ -68,7 +85,7 @@ export function createProfiler (device, canTime) {
       if (!canTime) return false
       const slot = ring.find(r => !r.busy)
       if (!slot) return false
-      cur = { names: [], steps: 0, slot, by }
+      cur = { names: [], render: [], steps: 0, slot, by }
       api.split = by === 'dispatch'
       return true
     },
@@ -118,17 +135,71 @@ export function createProfiler (device, canTime) {
     has (name) { return rows.has(name) && rows.get(name).length > 0 },
     get grain () { return grain / 1e6 }, // ms
     get overflow () { return overflow },
-    get timedFrames () { return timedFrames }
+    get timedFrames () { return timedFrames },
+    // Alone (main.js aloneTimes, for checking RENDER_BEGIN): fills, one function a submission,
+    // fill(encoder, stamp), stamp(name, render) the timestamps for a pass; each submission waited for
+    // before the next (a bounded list, one wait each). The caller has the queue idle first and holds
+    // its own submits until this resolves. Each pass's ms (taken as a frame's are) go to the row
+    // 'alone/' + name; returns { ms, raw } by name, raw with the begin stamps as written (null without
+    // timestamps, or while one is running).
+    async alone (fills) {
+      if (!canTime || aloneBusy) return null
+      aloneBusy = true
+      const out = {}
+      const raw = {} // the begin stamps as written, for checking RENDER_BEGIN
+      try {
+        for (const fill of fills.slice(0, ALONE_MAX)) {
+          const names = []
+          const render = []
+          const st = (name, isRender = false) => {
+            if (names.length >= ALONE_MAX) return {}
+            const k = names.length
+            names.push(name)
+            render.push(isRender)
+            return { timestampWrites: { querySet: aloneSet, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } }
+          }
+          const enc = device.createCommandEncoder()
+          fill(enc, st)
+          if (names.length) {
+            enc.resolveQuerySet(aloneSet, 0, 2 * names.length, aloneResolve, 0)
+            enc.copyBufferToBuffer(aloneResolve, 0, aloneRead, 0, 16 * names.length)
+          }
+          device.queue.submit([enc.finish()])
+          if (!names.length) { await device.queue.onSubmittedWorkDone(); continue }
+          await aloneRead.mapAsync(GPUMapMode.READ, 0, 16 * names.length)
+          const q = new BigInt64Array(aloneRead.getMappedRange(0, 16 * names.length).slice(0))
+          aloneRead.unmap()
+          let prevEnd = 0n
+          names.forEach((name, k) => {
+            const a0 = q[2 * k]; const b = q[2 * k + 1]
+            if (b < a0 || a0 === 0n) return
+            const a = render[k] && prevEnd > a0 ? (prevEnd < b ? prevEnd : b) : a0
+            if (b > prevEnd) prevEnd = b
+            ;(out[name] = out[name] || []).push(Number(b - a) / 1e6)
+            ;(raw[name] = raw[name] || []).push(Number(b - a0) / 1e6)
+          })
+        }
+        for (const [name, a] of Object.entries(out)) for (const ms of a) push('alone/' + name, ms)
+        return { ms: out, raw }
+      } finally { aloneBusy = false }
+    }
   }
-  // A timed frame's durations into the rows: each pass to its name and every prefix of it; the sim's
+  const aloneSet = canTime ? device.createQuerySet({ type: 'timestamp', count: 2 * ALONE_MAX }) : null
+  const aloneResolve = canTime ? device.createBuffer({ size: 16 * ALONE_MAX, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null
+  const aloneRead = canTime ? device.createBuffer({ size: 16 * ALONE_MAX, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null
+  let aloneBusy = false
+  // A timed frame's durations into the rows (a render pass from the end of the pass before it, RENDER_BEGIN): each pass to its name and every prefix of it; the sim's
   // per step; spans (first start to last end) for the frame and for the sim and the draw, gaps included.
   function take (f, q) {
     const sums = new Map()
     const lo = {}; const hi = {}
     let any = false
+    let prevEnd = 0n
     for (let k = 0; k < f.names.length; k++) {
-      const a = q[2 * k]; const b = q[2 * k + 1]
-      if (b < a || a === 0n) continue
+      const b = q[2 * k + 1]
+      if (b < q[2 * k] || q[2 * k] === 0n) continue
+      const a = f.render[k] && prevEnd > q[2 * k] ? (prevEnd < b ? prevEnd : b) : q[2 * k]
+      if (b > prevEnd) prevEnd = b
       any = true
       const d = b - a
       if (d > 0n && (!grain || Number(d) < grain)) grain = Number(d)

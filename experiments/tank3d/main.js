@@ -585,6 +585,33 @@ export async function start () {
     }
     nextFrame()
   }
+  // Render passes alone, for checking Profile's render rows (profile.js RENDER_BEGIN): the loop held, the
+  // field built in a submission of its own, then k marches (and upscales) each in its own submission,
+  // waited for one at a time (a bounded list), into a texture off screen. how: 'own' (that), 'after'
+  // (each march in one submission with a field build before it, as a frame has it), 'batch' (the field
+  // then k marches in one submission). Returns { ms, raw }: each pass's time as Profile now takes it,
+  // and with the begin stamp as written. Measured on the M3 Pro (141k, 2560x1294 at Resolution 0.5),
+  // march ms: own 0.85 to 0.92; after, raw 3.41 to 4.19 (the splat, the field and the march), taken 0.79
+  // to 0.92; batch, raw 3.41, 4.46, 5.37, 6.42 (each march from the submission's start), taken 0.85.
+  async function aloneTimes ({ k = 3, how = 'own' } = {}) {
+    const keep = running
+    running = false
+    await device.queue.onSubmittedWorkDone()
+    const tex = device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT })
+    const view = tex.createView()
+    const c = camera()
+    const look = fieldLook(Math.min(1, due))
+    const march = (e, st) => renderer.drawView(e, view, c, viewOpts(), geo, { stamp: (name, r) => st(name, r) }, screenSize())
+    const field = (e, st) => renderer.buildField(e, look, st ? { split: false, stamp: name => st(name) } : null)
+    const fills = []
+    if (how === 'own') { fills.push(e => field(e)); for (let j = 0; j < k; j++) fills.push(march) }
+    else if (how === 'after') for (let j = 0; j < k; j++) fills.push((e, st) => { field(e, st); march(e, st) })
+    else fills.push((e, st) => { field(e); for (let j = 0; j < k; j++) march(e, st) })
+    try { return await prof.alone(fills) } finally {
+      tex.destroy()
+      if (keep) { running = true; last = performance.now(); nextFrame() }
+    }
+  }
   // A frame's work: steps of the lava and, with a view to draw to, the field and the march; the
   // profiler's timestamps when it times this frame (prof, else null), resolved at the end.
   let lastTimed = null
@@ -620,7 +647,7 @@ export async function start () {
   // per step, the rest per frame.
   const profileBox = document.querySelector('#profile')
   const PROFILE_WINDOW = 120
-  profileBox.title = `GPU time from WebGPU timestamps, ms: mean, median and least over the last ${PROFILE_WINDOW} timed frames. Sim rows are per step (a frame's steps summed, divided by them), the draw's per frame. Timestamps are rounded (Chrome: 100 microseconds unless WebGPU developer features are on in chrome://flags; the first line shows the smallest step seen), so a pass shorter than a step reads 0 or one step: its mean over ${PROFILE_WINDOW} frames is right, its median and least are not. With the GPU shared with other programs every pass reads long (their work lands between its timestamps): trust the least and ratios in one load. Passes can overlap on the GPU, so passes summed can exceed the span. By dispatch: each dispatch of a lumped pass is its own pass (an extra pass begin and end each); by pass: today's passes, lumped. Spans: first start to last end, gaps (and other programs' work) included. CPU: this page's JavaScript to encode the frame, and the submit call.`
+  profileBox.title = `GPU time from WebGPU timestamps, ms: mean, median and least over the last ${PROFILE_WINDOW} timed frames. Sim rows are per step (a frame's steps summed, divided by them), the draw's per frame. Timestamps are rounded (Chrome: 100 microseconds unless WebGPU developer features are on in chrome://flags; the first line shows the smallest step seen), so a pass shorter than a step reads 0 or one step: its mean over ${PROFILE_WINDOW} frames is right, its median and least are not. Which rows to trust: the compute rows (sim, draw/splat, draw/field) are each pass's own, and agree with saturated timing. The render rows (draw/march, draw/upscale) are timed from the end of the pass before them, since a render pass's begin stamp is written early (on this M3 Pro it took in the field build, so the march read three times its cost until 2026-11-19): right while every pass before them is timed (Handicap's untimed draws land in the march); window.tank3d.aloneTimes() checks them alone. With the GPU shared with other programs every pass reads long (their work lands between its timestamps): trust the least and ratios in one load. Passes summed should match the span; over it means passes overlapped. By dispatch: each dispatch of a lumped pass is its own pass (an extra pass begin and end each); by pass: today's passes, lumped. Spans: first start to last end, gaps (and other programs' work) included. CPU: this page's JavaScript to encode the frame, and the submit call.`
   function showProfile () {
     profileBox.style.display = opts.profile ? '' : 'none'
     if (!opts.profile) return
@@ -1173,6 +1200,8 @@ export async function start () {
     piecesOf,
     profile,
     benchFrames,
+    aloneTimes,
+    device,
     opts, defaults, hidden, benchPasses, orbitCam, camera, renderer,
     get sim () { return sim },
     get geo () { return geo },

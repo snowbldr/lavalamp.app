@@ -1194,7 +1194,7 @@ export function createRenderer (device, format) {
   // droplets, 1 on); geo: geometry.js; size: the view's
   // { w, h } and the march's scale of it (Resolution)
   function drawView (encoder, view, c, o, geo, prof = null, size = null) {
-    const passes = name => prof ? prof.stamp('draw/' + name) : {}
+    const passes = name => prof ? prof.stamp('draw/' + name, true) : {} // render passes (profile.js RENDER_BEGIN)
     const s = state
     // Anti-alias: 1 edges and 2 supersampled edges in the march; 3 FXAA on the march's image, at
     // Resolution 1 too (drawn through the upscale's pass at scale 1)
