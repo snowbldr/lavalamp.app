@@ -131,6 +131,11 @@ const defaults = {
   // where it sits never hides it (Robert: "watch the small particles disappear and reaapper as they recombine");
   // 0 the bead as it was, crossing the iso at a voxel's middle (?dropFloor=0)
   dropFloor: 0.1,
+  // Necks (render.js NECK): a particle with less lava round it than Neck size (within the sim's radius,
+  // the sim's NCOUNT) splats up to 1 + Necks times its weight, so a stretched neck or thread is drawn about
+  // as thick as its lava to the pinch, as a lone droplet already is by its bead; 0 off (?necks=0)
+  necks: 1.5,
+  neckSize: 32,
   roundDrops: 1, // Round droplets: droplets cut from the cubic through the voxels (render.js catmullRom, Robert: "do the small ones have to be so blocky?"); 0 the trilinear field, diamonds and slivers
   smooth: 1, // Normals in the panel: the normal from the cubic B-spline (render.js shadeLava); 0 central differences, which striped
   // The 2D lamp's Smooth and Blend (render.js BLUR_WGSL), radii in particle spacings: the field the
@@ -604,6 +609,8 @@ export async function start () {
   slider('Smooth', 'blur', 0, 8, 0.1, null, 'The field the surface is shaded from, blurred, in particle spacings: up, the particles\' bumps no longer show in the light (the shape is not blurred) (?blur=)')
   slider('Blend', 'blend', 0, 12, 0.1, null, 'The heat colour blurred, in particle spacings, never less than Smooth: up, hot and cold run together more (?blend=)')
   slider('Droplets', 'beads', 0, 2, 0.05, null, 'A lone particle drawn as a bead this many spacings across, a few together a little more: up, bigger droplets; 0 under four or five particles nothing is drawn (?beads=)')
+  slider('Necks', 'necks', 0, 3, 0.05, () => showMode(), 'Stretched lava drawn as thick as it is: a particle with few neighbours (a neck, a thread, a thin sheet, a small piece) weighs up to 1 + this much more in the drawn field, so a neck thins smoothly to the pinch instead of fading to a hairline and flickering before it snaps. Up, thicker threads; 0 off, as before. Flat surfaces and lone droplets are not changed (?necks=)')
+  slider('Neck size', 'neckSize', 8, 48, 1, null, 'Necks: the neighbours (lava within the sim\'s reach of 2.45 spacings) under which a particle counts as thin; the weight is full at a quarter of it. Up, thicker structures count too (a flat surface has 32 to 48, a blob\'s rim from about 24): past about 36 the rims of blobs swell (?neckSize=)', () => opts.necks > 0)
 
   heading('Quality')
   slider('Grain', 'grain', 40, 160, 1, () => { byHand('grain'); rebuild() }, 'Particles across the screen\'s height: up, finer lava and many more particles (Grain cubed), slower; the lamp moves the same (cells and heat follow it). Starts the lava over (?grain=)')
@@ -736,7 +743,7 @@ export async function start () {
   const fireOpts = () => ({ reach: opts.cellReach, pattern: opts.pattern, rate: opts.fireRate, chillRate: opts.chillRate, cluster: opts.cluster, chillCluster: opts.chillCluster, vary: opts.vary, mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
   const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
-  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, floor: opts.dropFloor, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat })
+  const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, floor: opts.dropFloor, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat, neck: opts.necks, neckN: opts.neckSize })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })
   const viewOpts = () => ({ upscale: opts.upscale, aa: opts.aa, aaWidth: opts.aaWidth, iso: opts.iso, bg: theme().bgColor, wall: opts.wall, spec: opts.spec, rim: opts.rim, diffuse: opts.diffuse, edge: opts.edge, peek: opts.peek, depthShade: opts.depthShade, smooth: opts.smooth, roundDrops: opts.roundDrops, skipLevels: opts.skipLevels, debug: debugView(), debugScale: (DEBUG_VIEWS[opts.debug] || [])[3], honey: honeyView() })
   // Show cells (render.js cellsOver): the lattice, the sim's lines and the lit cells, in Peek
@@ -1710,7 +1717,178 @@ export async function start () {
     legend.style.whiteSpace = 'pre-wrap'
   }
 
+  // ---- Necks (Robert: "when the lava stretches, we get that too low of particle density problem and
+  // nothing renders"). The lava's thin parts, from the sim: free lava (out of the cells) with under thinN
+  // lava within the sim's radius (2.45 spacings; the bulk has about 70, a flat surface 32 to 48), joined
+  // within the radius on two opposite sides (two neighbours at least 120 degrees apart), so a neck, a thread
+  // or a thin sheet still held together by the sim, not a tip. The candidates are the particles the sim
+  // itself counts under thinN (NCOUNT; FLIP N RELAX's bulk reads 99), so a scan is under a second at 600k.
+  // For each in view (margin px off the screen's edges): whether the picture shows lava there (the frame
+  // drawn as the lamp draws it, the background swapped for magenta, lava wherever a pixel is off it, a 3 by
+  // 3 window: missed if none), the field there (read back, trilinear, as the march cuts it), and the drawn
+  // radius round it (the nearest pixel without lava, in spacings: a lone droplet's bead is 0.5; under 0.25
+  // is a hairline). Gaps: every neighbour within the radius, the screen segment to it sampled a pixel at a
+  // time, the share without lava, as length in spacings. The neck's pixels (a disc a bead wide round each)
+  // and the mask are kept under keep, so the next scan under the same key a step later counts flicker:
+  // neck pixels that changed between lava and not. look, view: overrides for the draw, for A/B on the same
+  // particles (look: { neck: 0 } is the lamp without Necks). Nothing here runs unless asked.
+  async function neckScan ({ thinN = 24, alpha = 1, look = {}, view = {}, keep = null, field = true, margin = 24 } = {}) {
+    const wasRunning = running
+    running = false
+    await device.queue.onSubmittedWorkDone()
+    const t0 = performance.now()
+    const s = sim
+    try {
+      const n = s.n
+      const p = await s.read()
+      const prev = await s.read(s.prevOffset)
+      const mass = await s.readMass()
+      const count = await s.readBuffer('F', s.countOffset, n * 4, Float32Array)
+      const R = SIM_DEFAULTS.radius
+      const at = i => [0, 1, 2].map(j => prev[4 * i + j] + (p[4 * i + j] - prev[4 * i + j]) * alpha)
+      const free = []
+      for (let i = 0; i < n; i++) {
+        const y = p[4 * i + 1]; const z = p[4 * i + 2]
+        if (y < geo.floorAt(z) - 0.5 || y > geo.ceilAt(z) + 0.5 || !(mass[i] > 0)) continue
+        free.push(i)
+      }
+      const cells = new Map()
+      const key = (a, b, c) => (a + 1024) * 4194304 + (b + 1024) * 2048 + (c + 1024)
+      const cellOf = i => [Math.floor(p[4 * i] / R), Math.floor(p[4 * i + 1] / R), Math.floor(p[4 * i + 2] / R)]
+      for (const i of free) { const k = key(...cellOf(i)); let l = cells.get(k); if (!l) cells.set(k, l = []); l.push(i) }
+      const c = camera()
+      const w = canvas.width; const h = canvas.height
+      // canvas pixels, and half a spacing there
+      const proj = q => {
+        const r = [q[0] - c.pos[0], q[1] - c.pos[1], q[2] - c.pos[2]]
+        const z = r[0] * c.fwd[0] + r[1] * c.fwd[1] + r[2] * c.fwd[2]
+        if (z <= 1e-3) return null
+        const x = r[0] * c.right[0] + r[1] * c.right[1] + r[2] * c.right[2]
+        const y = r[0] * c.up[0] + r[1] * c.up[1] + r[2] * c.up[2]
+        return [((x / (z * c.tanHalf * c.aspect)) + 1) / 2 * w, (1 - (y / z - (c.shift || 0)) / c.tanHalf) / 2 * h, 0.5 * SPACING / (z * c.tanHalf) * h / 2]
+      }
+      const neck = []
+      for (const i of free) {
+        if (count[i] >= thinN) continue
+        const c0 = cellOf(i)
+        const links = []
+        for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
+          const l = cells.get(key(c0[0] + a, c0[1] + b, c0[2] + d)); if (!l) continue
+          for (const j of l) {
+            if (j === i) continue
+            const v = [p[4 * j] - p[4 * i], p[4 * j + 1] - p[4 * i + 1], p[4 * j + 2] - p[4 * i + 2]]
+            const r = Math.hypot(...v)
+            if (r < R) links.push({ j, u: v.map(x => x / r) })
+          }
+        }
+        let both = false
+        for (let a = 0; a < links.length && !both; a++) for (let b = a + 1; b < links.length; b++) { const u = links[a].u; const v = links[b].u; if (u[0] * v[0] + u[1] * v[1] + u[2] * v[2] < -0.5) { both = true; break } }
+        if (!both) continue
+        const q = at(i)
+        if (!inView(c, q)) continue
+        const sc = proj(q)
+        if (!sc || sc[0] < margin || sc[1] < margin || sc[0] > w - margin || sc[1] > h - margin) continue
+        neck.push({ i, q, sc, links })
+      }
+      // the frame, background magenta
+      const bpr = Math.ceil(w * 4 / 256) * 256
+      const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC })
+      const buf = device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+      const enc = device.createCommandEncoder()
+      renderer.buildField(enc, { ...fieldLook(alpha), ...look })
+      renderer.drawView(enc, tex.createView(), c, { ...viewOpts(), bg: { r: 255, g: 0, b: 255 }, ...view }, geo, null, screenSize())
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [w, h])
+      device.queue.submit([enc.finish()])
+      await buf.mapAsync(GPUMapMode.READ)
+      const px = new Uint8Array(buf.getMappedRange().slice(0))
+      buf.unmap(); buf.destroy(); tex.destroy()
+      const bgra = format.startsWith('bgra')
+      const mask = new Uint8Array(w * h)
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const o = y * bpr + x * 4
+        mask[y * w + x] = Math.max(255 - px[o + (bgra ? 2 : 0)], px[o + 1], 255 - px[o + (bgra ? 0 : 2)]) > 40 ? 1 : 0
+      }
+      const lavaNear = (x, y) => { const X = Math.round(x); const Y = Math.round(y); for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) { const xx = X + a; const yy = Y + b; if (xx >= 0 && yy >= 0 && xx < w && yy < h && mask[yy * w + xx]) return true } return false }
+      const fld = field ? await renderer.readField() : null
+      const fieldAt = q => {
+        const gx = (q[0] - fld.origin[0]) / fld.vox - 0.5; const gy = (q[1] - fld.origin[1]) / fld.vox - 0.5; const gz = (q[2] - fld.origin[2]) / fld.vox - 0.5
+        const i0 = Math.floor(gx); const j0 = Math.floor(gy); const k0 = Math.floor(gz)
+        let v = 0
+        for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let d = 0; d < 2; d++) {
+          const i = Math.min(fld.rx - 1, Math.max(0, i0 + a)); const j = Math.min(fld.ry - 1, Math.max(0, j0 + b)); const k = Math.min(fld.rz - 1, Math.max(0, k0 + d))
+          v += (a ? gx - i0 : 1 - gx + i0) * (b ? gy - j0 : 1 - gy + j0) * (d ? gz - k0 : 1 - gz + k0) * fld.data[i + fld.rx * (j + fld.ry * k)]
+        }
+        return v
+      }
+      const out = { step: Math.round(s.time / FRAME), necks: neck.length, missed: 0, missedUnderIso: 0, gapSp: 0, gapLinks: 0, links: 0, fields: [], drawnR: [], list: [] }
+      const neckPx = new Set()
+      const seen = new Set()
+      for (const e of neck) {
+        const shown = lavaNear(e.sc[0], e.sc[1])
+        const r = Math.max(1.5, e.sc[2])
+        for (let yy = Math.floor(e.sc[1] - r); yy <= Math.ceil(e.sc[1] + r); yy++) for (let xx = Math.floor(e.sc[0] - r); xx <= Math.ceil(e.sc[0] + r); xx++) if ((xx - e.sc[0]) ** 2 + (yy - e.sc[1]) ** 2 <= r * r && xx >= 0 && yy >= 0 && xx < w && yy < h) neckPx.add(yy * w + xx)
+        const f = fld ? fieldAt(e.q) : null
+        if (fld) out.fields.push(f)
+        // the drawn radius: the nearest pixel without lava, square rings out to 3 spacings
+        const X = Math.round(e.sc[0]); const Y = Math.round(e.sc[1]); const maxR = Math.ceil(6 * e.sc[2])
+        let rr = 0
+        for (; rr <= maxR; rr++) {
+          let open = false
+          for (let a = -rr; a <= rr && !open; a++) for (const [xx, yy] of [[X + a, Y - rr], [X + a, Y + rr], [X - rr, Y + a], [X + rr, Y + a]]) if (xx >= 0 && yy >= 0 && xx < w && yy < h && !mask[yy * w + xx]) { open = true; break }
+          if (open) break
+        }
+        out.drawnR.push(rr / (2 * e.sc[2]))
+        out.list.push({ i: e.i, x: Math.round(e.sc[0]), y: Math.round(e.sc[1]), count: count[e.i], field: f, shown })
+        if (!shown) { out.missed++; if (fld && f < opts.iso) out.missedUnderIso++ }
+        for (const { j } of e.links) {
+          const pair = Math.min(e.i, j) + ':' + Math.max(e.i, j)
+          if (seen.has(pair)) continue
+          seen.add(pair)
+          const q2 = at(j); const s2 = proj(q2)
+          if (!s2) continue
+          const L = Math.hypot(q2[0] - e.q[0], q2[1] - e.q[1], q2[2] - e.q[2]) / SPACING
+          const steps = Math.max(2, Math.ceil(Math.hypot(s2[0] - e.sc[0], s2[1] - e.sc[1])))
+          let miss = 0
+          for (let t = 0; t <= steps; t++) if (!lavaNear(e.sc[0] + (s2[0] - e.sc[0]) * t / steps, e.sc[1] + (s2[1] - e.sc[1]) * t / steps)) miss++
+          out.links++
+          if (miss) { out.gapLinks++; out.gapSp += L * miss / (steps + 1) }
+        }
+      }
+      const was = keep && window['__neckScan ' + keep]
+      if (was && was.w === w && was.h === h && was.step !== out.step) {
+        let flips = 0; let of = 0
+        for (const a of new Set([...neckPx, ...was.neckPx])) { of++; if (mask[a] !== was.mask[a]) flips++ }
+        out.flicker = flips; out.flickerOf = of; out.flickerFrom = was.step
+      }
+      if (keep) window['__neckScan ' + keep] = { w, h, mask, neckPx, step: out.step }
+      out.mask = mask
+      const q = (a, f) => { if (!a.length) return null; const b = Float32Array.from(a).sort(); return +b[Math.min(b.length - 1, Math.floor(f * b.length))].toFixed(2) }
+      out.summary = { step: out.step, necks: out.necks, missed: out.missed, underIso: out.missedUnderIso, gapLinks: out.gapLinks, links: out.links, gapSp: +out.gapSp.toFixed(1), fieldP05: q(out.fields, 0.05), fieldP50: q(out.fields, 0.5), lowField: out.fields.filter(f => f < 0.6).length, drawnRP10: q(out.drawnR, 0.1), drawnRP50: q(out.drawnR, 0.5), hairline: out.drawnR.filter(x => x < 0.25).length, flicker: out.flicker, flickerOf: out.flickerOf }
+      out.ms = Math.round(performance.now() - t0)
+      return out
+    } finally {
+      if (wasRunning) { running = true; last = performance.now(); nextFrame() }
+    }
+  }
+  // Steps the lava to step N exactly (lava time N / 60), nothing drawn, at most 30 steps a submission,
+  // each waited for; touchAt(step): the touches for a scripted pull (one step a submission then)
+  async function stepTo (N, touchAt = null) {
+    const keep = running
+    running = false
+    while (Math.round(sim.time / FRAME) < N) {
+      const enc = device.createCommandEncoder()
+      const k = touchAt ? 1 : Math.min(30, N - Math.round(sim.time / FRAME))
+      for (let j = 0; j < k; j++) sim.step(enc, FRAME, simOpts(), touchAt ? touchAt(Math.round(sim.time / FRAME)) : [])
+      device.queue.submit([enc.finish()])
+      await device.queue.onSubmittedWorkDone()
+    }
+    if (keep) { running = true; last = performance.now(); nextFrame() }
+    return Math.round(sim.time / FRAME)
+  }
+
   window.tank3d = {
+    neckScan,
+    stepTo,
     hiddenScan,
     advance,
     debugStats,

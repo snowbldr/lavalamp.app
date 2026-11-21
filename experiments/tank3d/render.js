@@ -40,7 +40,7 @@ import { computePhase } from './profile.js'
 // 1024 is under 1, and a colour channel the theme leaves near 0) adds nothing to the u32 sums, so its
 // atomic is left out; the sums, and so the field, are the same to the bit.
 const splatWGSL = (debug, sparse = debug, lean = false) => /* wgsl */`
-struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
+struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f, nk: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read> V: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> racc: array<atomic<u32>>;
@@ -82,6 +82,30 @@ const WR = 1024.0;
 // read big lava's field in their peak. All three on, two more cuts each: Relax 0 of 200, FLIP N RELAX 0 of 234.
 const DROP = 2.5;
 const DROP_FROM = 0.6;
+// NECK. Robert: "when the lava stretches, we get that too low of particle density problem and nothing renders
+// and we miss all the fine details of the stretch and snap interaction". Measured with main.js neckScan (the
+// particles the sim holds together on two sides with under 24 neighbours within its radius, the frame drawn
+// with the background swapped for magenta): no neck particle was ever left without lava at its pixel (0 of
+// 211 sightings, a step apart through a pinch in Relax at Grain 100; 0 of 662 on Robert's FLIP N RELAX link
+// at Grain 160; 0 of 18 and 13 in FLIP N RELAX at 100 and Relax at 160), and the pieces it snaps into are the
+// sim's own (nothing within its radius across the gap). What does happen is that the field at a neck sits on
+// the iso: 0.52 to 0.65 at its particles against 0.76 or more at a flat surface's, so it is drawn as a hairline
+// (drawn radius 0.17 to 0.33 spacings at its thinnest tenth, where a lone droplet's bead is 0.5) that wavers in
+// and out (1,121 neck pixels changed a step of 19,000, 27 to 77 a step), then snaps early and the pieces pop up
+// rounder. On the same particles Sparse field off, Skip levels 1, Round droplets off and Smooth 0 changed none
+// of it to the pixel (56 of 211 under 0.6, 25 hairlines, 1,121 flips), Drop floor 0 and Anti-alias off made it
+// worse (35 and 38 hairlines), Detail fine (another pinch) left 9% under 0.6 and 903 flips of 11,551. The sim's density cannot tell a neck from a surface (LDENS 3.9 to 4.1 at
+// both: the surface tension packs a neck's particles to 0.8 spacings), but its neighbour count can (under
+// 24 in a neck, 32 to 48 on a flat surface), so the density pass now counts the lava within its radius
+// (sim.js NCOUNT) and a particle under Neck size (32) weighs up to 1 + Necks more, by the square of how far
+// under it is, full at a quarter of it, never less than its bead. A lattice model of the kernel says why:
+// a neck at the rest spacing is drawn at its volume's radius (5 across: 1.16 against 1.26 spacings), stretched
+// 1.6 times along it 0.71 against 1.0, at 2 times pinched to nothing between its layers; with the weight
+// 1.23 and continuous. Tried first, the density compensated splat (rest over LDENS, capped at 2): necks as
+// thick, but every flat surface swelled with them (12,300 to 17,300 more lava pixels of 660,000 in calm scenes,
+// against 4 to 330 for the count). The weight also fills out pieces of 10 to 30 particles that the field drew
+// under their volume (a lattice droplet of 27 drawn 1.54 spacings across its radius against 1.86, 1.61 with it);
+// a lone droplet keeps its bead, which is larger.
 fn heatColor(u0: f32) -> vec3f {
   let u = clamp(u0, 0.0, 1.0);
   var a = array<f32, 5>(0.0, R.at.x, R.at.y, R.at.z, 1.0);
@@ -107,7 +131,12 @@ fn heatColor(u0: f32) -> vec3f {
     col = select(select(vec3f(1.0, 0.3, 0.12), vec3f(0.15, 0.4, 1.0), isBulk), vec3f(0.2, 1.0, 0.35), mass > 1.0);
   }` : ''}
   let dl = clamp((DROP - F[prevAt.y + i]) / (DROP - DROP_FROM), 0.0, 1.0);
-  let bead = 1.0 + R.at.w * dl * dl;
+  var bead = 1.0 + R.at.w * dl * dl;
+  // Necks (NECK above): nk.x Necks, nk.y Neck size, nk.z where the weight is full; the sim's count at prevAt.w
+  if (R.nk.x > 0.0) {
+    let tn = clamp((R.nk.y - F[prevAt.w + i]) / (R.nk.y - R.nk.z), 0.0, 1.0);
+    bead = max(bead, 1.0 + R.nk.x * tn * tn);
+  }
   let pr = (p.xyz - R.origin.xyz) / R.origin.w;
   let h = R.k.x * select(1.0, pow(mass, 1.0 / 3.0), mass > 1.0);
   let dimsI = vec3i(R.dims.xyz);
@@ -176,7 +205,7 @@ fn marked(vlo: vec3i, vhi: vec3i, fd: vec3i, prev: bool) -> bool {
 }
 `
 const CLEAR_WGSL = /* wgsl */`
-struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
+struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f, nk: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read_write> racc: array<u32>;
 @group(0) @binding(8) var<storage, read> bricksC: array<u32>;
@@ -189,7 +218,7 @@ struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4
 }
 `
 const resolveWGSL = sparse => /* wgsl */`
-struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f }
+struct RP { dims: vec4u, origin: vec4f, k: vec4f, at: vec4f, c0: vec4f, c1: vec4f, c2: vec4f, c3: vec4f, c4: vec4f, nk: vec4f }
 @group(0) @binding(0) var<uniform> R: RP;
 @group(0) @binding(1) var<storage, read> racc: array<u32>;
 @group(0) @binding(2) var field: texture_storage_3d<rgba16float, write>;
@@ -1182,7 +1211,7 @@ export function createRenderer (device, format) {
   const upBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   let low = null // the scaled march's texture { tex, w, h, bg }
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' })
-  const rpBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  const rpBuf = device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const prevBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
   const blurBufs = [0, 1, 2].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }))
   const viewBuf = device.createBuffer({ size: (23 + MAX_LIT) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
@@ -1268,9 +1297,10 @@ export function createRenderer (device, format) {
     const marchBG = marchWith(fieldTex)
     const marchSmoothBG = marchWith(smoothTex)
     state = { sim, spacing, vox, origin, rx, ry, rz, cx, cy, cz, box, racc, splatBG, resolveBG, halfBG, blurBG, hd, coarseBG, gateBG, marchBG, marchSmoothBG, fieldTex, smoothTex, coarseTex, gateTex, coarse2Tex, coarse3Tex, up2BG, up3BG, c2d, c3d, debug: null, sparse, parity: 0, sparseOK: false, blur: [0, 0], owned: [racc, fieldTex, coarseTex, gateTex, coarse2Tex, coarse3Tex, smoothTex, blurA, blurB, ...bricks] }
-    device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, 0]))
+    device.queue.writeBuffer(prevBuf, 0, new Uint32Array([sim.prevOffset / 16, sim.densOffset / 4, (sim.massOffset || 0) / 4, sim.countOffset / 4]))
   }
-  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none), floor
+  // o: blob, alpha, gravity, theme, iso, beads (a lone particle's bead across, in spacings; 0 none), neck and
+  // neckN (Necks and Neck size, NECK above), floor
   // (Drop floor: a lone bead at its worst place in its voxel this share over the iso; 0 the old size),
   // smooth and blend (the blurs' radii, in spacings; 0 none)
   function setLook (o) {
@@ -1298,13 +1328,13 @@ export function createRenderer (device, format) {
     }
     s.bead = bead
     for (let k = 0; k < 3; k++) { const b = new ArrayBuffer(16); new Uint32Array(b)[0] = k; new Float32Array(b).set([rS, rC], 1); device.queue.writeBuffer(blurBufs[k], 0, b) }
-    const rp = new ArrayBuffer(144)
+    const rp = new ArrayBuffer(160)
     new Uint32Array(rp, 0, 4).set([s.rx, s.ry, s.rz, s.sim.n])
     const f = new Float32Array(rp, 16)
     const th = o.theme
     const c = k => [th[k].r / 255, th[k].g / 255, th[k].b / 255, 0]
     f.set([...s.origin, s.vox, h, norm, o.alpha, 1 / (2 * o.gravity), th.heatCoolAt ?? 0.25, th.heatWarmAt ?? 0.5, th.heatHotAt ?? 0.75, bead - 1,
-      ...c('heatCold'), ...c('heatCool'), ...c('heatWarm'), ...c('heatHot'), ...c('heatPeak')])
+      ...c('heatCold'), ...c('heatCool'), ...c('heatWarm'), ...c('heatHot'), ...c('heatPeak'), o.neck || 0, o.neckN ?? 32, (o.neckN ?? 32) * 0.25, 0])
     device.queue.writeBuffer(rpBuf, 0, rp)
   }
   // prof: profile.js's profiler while it times this frame, else null. o.debug: the Debug view (1 to 5,

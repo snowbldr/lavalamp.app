@@ -226,6 +226,9 @@ fn MASS(i: u32) -> u32 { return 6u * P.capacity + i; }
 // the density from the lava alone, DENS without the glass's share: render.js's droplet beads read it (a lone
 // droplet against the glass had a DENS of 1.5 to 4 from the glass alone, and lost its whole bead)
 fn LDENS(i: u32) -> u32 { return 7u * P.capacity + i; }
+// the lava within the radius (units, a merged neighbour its mass; the glass left out): render.js's neck weight
+// reads it to tell a thin neck from a blob's surface, whose LDENS are the same
+fn NCOUNT(i: u32) -> u32 { return 8u * P.capacity + i; }
 const GRAVE = vec4f(0.0, -1e7, 0.0, 0.0);
 // a neighbour's lava in the band's sums: with Merge a merged particle counts as the units it carries
 // (Calm merge puts merged particles beside the band); without, 1 and no read
@@ -805,20 +808,23 @@ fn density(@builtin(global_invocation_id) id: vec3u) {
   let c = cellOf3(p);
   var d = 0.0;
   var dn = 0.0;
+  var nc = 0.0;
 ${neighbours(`
         let r = length(V[POS(j)].xyz - p);
         if (r >= P.radius) { continue; }
         let g = 1.0 - r / P.radius;
         let mj = mOf(j);
         d += mj * g * g;
-        dn += mj * g * g * g;`)}
-  densityEnd(i, p, d, dn);
+        dn += mj * g * g * g;
+        nc += mj;`)}
+  densityEnd(i, p, d, dn, nc);
 }
 // the density's sums (the neighbours') to its pressures, the glass's share added
-fn densityEnd(i: u32, p: vec3f, d0: f32, dn0: f32) {
+fn densityEnd(i: u32, p: vec3f, d0: f32, dn0: f32, nc: f32) {
   var d = d0;
   var dn = dn0;
   F[LDENS(i)] = d0;
+  F[NCOUNT(i)] = nc;
   if (F[HOME(i)] < 0.0) { let gs = glass(p, 0.0, 0.0); d += gs.d; dn += gs.dn; }
   else if (P.hex > 0.5) { let gs = cellGlass(i, p, 0.0, 0.0); d += gs.d; dn += gs.dn; }
   F[DENS(i)] = d;
@@ -1103,6 +1109,7 @@ fn nbrBuild(@builtin(global_invocation_id) id: vec3u) {
   var m = 0u;
   var d = 0.0;
   var dn = 0.0;
+  var nc = 0.0;
   for (var dz = -1; dz <= 1; dz++) {
     for (var dy = -1; dy <= 1; dy++) {
       let run = rowRun(c, dy, dz);
@@ -1111,14 +1118,14 @@ fn nbrBuild(@builtin(global_invocation_id) id: vec3u) {
         if (j == i) { continue; }
         let r = length(V[POS(j)].xyz - p);
         if (r >= reach) { continue; }
-        if (r < P.radius) { let g = 1.0 - r / P.radius; let mj = mOf(j); d += mj * g * g; dn += mj * g * g * g; }
+        if (r < P.radius) { let g = 1.0 - r / P.radius; let mj = mOf(j); d += mj * g * g; dn += mj * g * g * g; nc += mj; }
         if (listed && m < ${MAXN}u) { NB[m * P.nbCap + id.x] = j; }
         m++;
       }
     }
   }
   if (listed) { NB[P.nbCap * ${MAXN}u + id.x] = select(NONE, m, m <= ${MAXN}u); }
-  if (fuse) { densityEnd(i, p, d, dn); }
+  if (fuse) { densityEnd(i, p, d, dn, nc); }
 }
 // fixed point for the splat's integer atomics: velocity times weight, weight, temperature times weight
 const VS = 256.0;
@@ -1535,7 +1542,7 @@ fn split(@builtin(global_invocation_id) id: vec3u) {
     F[TEMP(j)] = t;
     F[HOME(j)] = home; // the merged particle's pot (Calm merge), or -1
     F[MASS(j)] = 1.0;
-    F[DENS(j)] = F[DENS(i)]; F[LDENS(j)] = F[LDENS(i)]; F[PRESS(j)] = F[PRESS(i)]; F[NEAR(j)] = F[NEAR(i)];
+    F[DENS(j)] = F[DENS(i)]; F[LDENS(j)] = F[LDENS(i)]; F[PRESS(j)] = F[PRESS(i)]; F[NEAR(j)] = F[NEAR(i)]; F[NCOUNT(j)] = F[NCOUNT(i)];
     GF[GF_FLAG(j)] = 1.0;
   }
 }
@@ -1870,6 +1877,7 @@ fn g2pOne(i: u32) -> bool {
   let d = w * 0.41888;
   F[DENS(i)] = d;
   F[LDENS(i)] = d;
+  F[NCOUNT(i)] = 99.0; // the bulk: never a neck
   F[PRESS(i)] = P.stiffness * (d - P.rest);
   F[NEAR(i)] = P.near * w * 0.20944;
   atomicAdd(&A[MEAN()], u32(d * 64.0 * F[MASS(i)]));
@@ -2041,7 +2049,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     params: device.createBuffer({ size: 384, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     world: device.createBuffer({ size: WORLD_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     V: storage(7 * vec4Bytes),
-    F: storage(8 * capacity * 4),
+    F: storage(9 * capacity * 4),
     U: storage((4 * capacity + cells + 1 + Math.ceil(cells / 1024)) * 4),
     A: storage((cells + 1 + COUNTERS + 1) * 4),
     BOT: storage(Math.max(MAX_POTS * POT_FLOATS, honey ? hexTable(layout).length : 0) * 4),
@@ -2424,6 +2432,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     // each particle's density from the lava alone (LDENS: the density pass's sum of (1 - r / radius)^2 over
     // its neighbours, the glass left out), for render.js to tell a droplet from a blob
     densBuf: buffers.F, densOffset: 7 * capacity * 4,
+    countOffset: 8 * capacity * 4, // each particle's lava within the radius (NCOUNT), for render.js's neck weight
     massOffset: 6 * capacity * 4, // each particle's lava (Merge), for render.js to draw a merged one as its mass
     readMass: () => readBuffer('F', 6 * capacity * 4, n * 4, Float32Array),
     step, read, readHybrid, readBuffer,
