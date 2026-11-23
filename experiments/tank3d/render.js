@@ -457,7 +457,7 @@ struct U {
   cyl: vec4f,     // cylinder height, depth span, smooth, 0
   fbox0: vec4f, fbox1: vec4f, // the field's box, for Peek
   pl: array<vec4f, 6>,
-  ext: vec4f,     // x: Skip levels (1 the 4 voxel blocks alone, 2 and 8, 3 and 16)
+  ext: vec4f,     // x: Skip levels (1 the 4 voxel blocks alone, 2 and 8, 3 and 16), y: no lava (the View Dots)
   lamp: vec4f,    // the cylinder's lamp profile (geometry.js): floor y, ceiling y, end radius, taper height
   hex: vec4f,     // the honeycombs (hex.js), for Peek's Show cells: centre spacing, the inside's apothem, depth, on
   hexO: vec4f,    // the lattice's origin x and z, the lit cells' count
@@ -1017,7 +1017,8 @@ fn trace(uv: vec2f, aa: bool) -> vec4f {
     t0 = max(s.t0, 0.0); t1 = s.t1;
   }
   let back = col;
-  let h = march(o, d, t0, t1);
+  var h: Hit;
+  if (u.ext.y < 0.5) { h = march(o, d, t0, t1); }
   let front = !peek && s.t0 > 0.0;
   let iso = u.dims.w;
   let vs = u.field.w;
@@ -1402,7 +1403,7 @@ export function createRenderer (device, format) {
       geo.kind === 'cylinder' ? geo.height : geo.ceilMax - geo.floorMin, geo.depthSpan, o.smooth || 0, 2 * c.tanHalf / th * (o.aaWidth || 1),
       ...s.origin, aa === 1 || aa === 2 ? aa : 0, ...s.origin.map((v, i) => v + [s.rx, s.ry, s.rz][i] * s.vox), th])
     geo.planes.forEach((q, k) => uf.set([...q.n, q.d], 48 + 4 * k))
-    uf.set([o.skipLevels ?? 3, 0, 0, 0], 72)
+    uf.set([o.skipLevels ?? 3, o.noLava ? 1 : 0, 0, 0], 72) // y: no lava (main.js View Dots: the background, the glass and the cells alone)
     uf.set(geo.lamp || [0, geo.kind === 'cylinder' ? geo.height : 0, 0, 0], 76)
     const hx = o.honey
     if (hx) {

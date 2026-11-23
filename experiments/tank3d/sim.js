@@ -2260,6 +2260,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
   const wf = new Float32Array(wdata)
   const wu = new Uint32Array(wdata)
   let frame = 0
+  const carry = [] // (pass, groups) => more dispatches in the reorder, SORTED still set (dots.js Origin)
   let time = 0
   function writeParams (dt, o, touches) {
     const d = SIM_DEFAULTS
@@ -2321,7 +2322,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     const hy0 = { ...HYBRID_DEFAULTS, ...(o.hybrid || {}) }
     if (merged && !mergeOn(hy0)) { phase('merge', p => run(p, 'split', groups)); merged = false } // Merge 0 in the params: split every one
     phase('drift', p => run(p, 'drift', groups))
-    phase('sort', p => { run(p, 'clearCells', cg); run(p, 'countCells', groups); run(p, 'scanBlocks', cg); run(p, 'scanSums', 1); run(p, 'scanAdd', cg); run(p, 'scatter', groups); if (frame % 30 === 1) { for (const g of ['gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3']) run(p, g, groups); if (merged) run(p, 'resetFree', groups) } })
+    phase('sort', p => { run(p, 'clearCells', cg); run(p, 'countCells', groups); run(p, 'scanBlocks', cg); run(p, 'scanSums', 1); run(p, 'scanAdd', cg); run(p, 'scatter', groups); if (frame % 30 === 1) { for (const f of carry) f(p, groups); for (const g of ['gather1', 'put1', 'gather2', 'put2', 'gather3', 'put3']) run(p, g, groups); if (merged) run(p, 'resetFree', groups) } })
     const hy = { ...HYBRID_DEFAULTS, ...(o.hybrid || {}) }
     // FLIP N RELAX's three phases (in Relax empty: no pass at all)
     const nc = Math.ceil(cells / WG)
@@ -2435,7 +2436,7 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     countOffset: 8 * capacity * 4, // each particle's lava within the radius (NCOUNT), for render.js's neck weight
     massOffset: 6 * capacity * 4, // each particle's lava (Merge), for render.js to draw a merged one as its mass
     readMass: () => readBuffer('F', 6 * capacity * 4, n * 4, Float32Array),
-    step, read, readHybrid, readBuffer,
+    step, read, readHybrid, readBuffer, carry,
     // the honeycombs: firings to come (patterns.js: { t, cells, heat, life }, t in lava seconds; a cell
     // under the ceiling's count is chilled), and the cells lit now (for the renderer's glow)
     fire (list) { for (const f of [].concat(list)) queue.push({ ...f, t: f.t ?? heaterTime }); queue.sort((a, b) => a.t - b.t) },

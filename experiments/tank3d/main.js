@@ -17,6 +17,7 @@ import { buildGeometry, inView, SPACING } from './geometry.js'
 import { layoutPots, layoutGrid, layoutNoise, NOISE_DRAWS } from './pots.js'
 import { layoutHoney, HEX_DEFAULTS } from './hex.js'
 import { PATTERNS, PATTERN_RATES } from './patterns.js'
+import { createDots, COLOURS } from './dots.js'
 
 const FRAME = 1 / 60
 const ROOM_DEFAULT = 1.1
@@ -205,6 +206,17 @@ const defaults = {
   leanSplat: true, // Lean splat (render.js splatWGSL lean): no atomic for a write that adds 0; the same field to the bit
   // Skip levels (render.js COARSE_UP_WGSL): the march crosses empty water in blocks of 4 voxels (1), up to 8 (2) or up to 16 (3)
   skipLevels: 3,
+  // View (dots.js; Robert: "you know what we need is a particle view like I had in the 2d lamp. like each
+  // particle is drawn as a dot"): lava, dots (each particle a dot, no field built) or both (the dots over
+  // the lava dimmed). Dot size in pixels at the container's middle; Dot colour temperature, kind, speed
+  // (Speed full: spacings a step for the top of the ramp) or origin (the height at Mark); Slice the share
+  // of the depth drawn around Slice at (0 all)
+  view: 'lava',
+  dotSize: 4,
+  dotColour: 'temperature',
+  dotSpeed: 0.2,
+  slice: 0,
+  sliceAt: 0.5,
   paused: false
 }
 // The Debug view's choices: the number render.js takes, the panel's name, and the legend
@@ -510,6 +522,27 @@ export async function start () {
   select('Shape', 'container', [['tank', 'Tank'], ['cylinder', 'Cylinder']], () => { rebuild(); showMode() }, 'The container: a glass tank behind the screen, or a cylinder seen from outside and turning (?container=)')
   select('Floor', 'floor', [['honeycomb', 'Honeycomb'], ['pots', 'Pots and bottles']], () => { rebuild(); showMode() }, 'The floor and the ceiling: the heating and the cooling honeycomb, every cell a well holding its own lava, lit alone or in clusters; or the pots and bottles as before (?floor=pots)')
   select('Sim', 'sim', [['relax', 'Relax'], ['flip', 'FLIP N RELAX']], () => showMode(), 'Relax: every particle relaxed, as the 2D lamp. FLIP N RELAX: a grid moves the bulk and the surface band relaxes, cheaper with many particles; its own knobs show in their group (?sim=flip)')
+  // the Particles view (dots.js), its rows shown only with dots; V cycles it
+  const dotted = () => opts.view !== 'lava'
+  const VIEWS = [['lava', 'Lava'], ['dots', 'Dots'], ['both', 'Both']]
+  const viewChanged = () => { dots.mark(); showMode() }
+  select('View', 'view', VIEWS, viewChanged, 'Lava: the metaballs. Dots: every particle of the sim one dot, no lava surface (the field is not built, so it is cheaper). Both: the dots over the lava, dimmed. V cycles it (?view=lava, dots, both)')
+  select('Dot colour', 'dotColour', [['temperature', 'Temperature'], ['kind', 'Kind'], ['speed', 'Speed'], ['origin', 'Origin']], viewChanged, 'Temperature: the theme\'s gradient, a dark dot lifted and rimmed so cold lava shows on a dark background. Kind: orange the pool (FLIP N RELAX: its band), blue the bulk, grey lava in a cell, yellow in a lit cell, cyan in a chilled ceiling cell, green merged. Speed: its move over the last step, slate still to white at Speed full. Origin: its height when the view was chosen or Mark pressed, 8 bands of the free lava\'s height then from blue at the bottom to magenta at the top, grey in a cell (?dotColour=)', dotted)
+  slider('Dot size', 'dotSize', 1, 16, 0.5, null, 'Each dot\'s diameter in pixels at the container\'s middle, larger nearer and smaller farther (?dotSize=)', dotted)
+  slider('Speed full', 'dotSpeed', 0.02, 1, 0.01, null, 'Dot colour Speed: a move of this many spacings in a step is the top of the ramp (?dotSpeed=)', () => dotted() && opts.dotColour === 'speed')
+  slider('Slice', 'slice', 0, 1, 0.01, showMode, 'Draw only the dots within this share of the depth around Slice at, to see inside the lava; 0 draws them all. The tank\'s slice faces the glass, the cylinder\'s goes through the axis facing the camera (?slice=)', dotted)
+  slider('Slice at', 'sliceAt', 0, 1, 0.01, null, 'Where the slice is, a share of the depth from the front glass (the cylinder: across it, 0.5 through the axis) (?sliceAt=)', () => dotted() && opts.slice > 0)
+  const markB = document.createElement('button')
+  markB.textContent = 'Mark'
+  markB.title = 'Dot colour Origin: colour every particle by its height now, so its layers can be followed as they move'
+  markB.addEventListener('click', () => dots.mark())
+  register('_mark', markB, () => {}, () => dotted() && opts.dotColour === 'origin')
+  buttons(markB)
+  addEventListener('keydown', e => {
+    if (e.code !== 'KeyV' || e.metaKey || e.ctrlKey || (e.target.closest && e.target.closest('#panel'))) return
+    opts.view = VIEWS[(VIEWS.findIndex(v => v[0] === opts.view) + 1) % VIEWS.length][0]
+    controls.view.set(); viewChanged()
+  })
   const countRow = document.createElement('div')
   countRow.className = 'count'
   panel.append(countRow)
@@ -847,15 +880,20 @@ export async function start () {
   // profiler's timestamps when it times this frame (prof, else null), resolved at the end.
   let lastTimed = null
   let profMode = null
+  // View (dots.js): Dots draws the march for the background, the glass and the cells alone, no field
+  const dots = createDots(device, format)
+  const dotLook = () => ({ size: opts.dotSize, colour: COLOURS[opts.dotColour] ?? 0, slice: opts.slice, sliceAt: opts.sliceAt, speed: opts.dotSpeed, spacing: SPACING, alpha: Math.min(1, due), gravity: sim.gravity * opts.gravity, theme: theme(), veil: opts.view === 'both' ? 0.6 : 0, flip: opts.sim === 'flip', mid: opts.peek ? orbitCam.dist : geo.kind === 'cylinder' ? geo.dist : geo.L + geo.depth / 2 })
   function encodeFrame (encoder, steps, c, view, list, p) {
     if (p) p.steps(steps)
     for (let k = 0; k < steps; k++) sim.step(encoder, FRAME, simOpts(), list, p)
-    if (view) {
+    if (view && opts.view === 'dots') renderer.drawView(encoder, view, c, { ...viewOpts(), noLava: true }, geo, p, screenSize())
+    else if (view) {
       renderer.buildField(encoder, fieldLook(Math.min(1, due)), p)
       // the handicap (for measuring): the draw done again, untimed, before the timed one
       for (let k = 1; k < opts.handicap; k++) { renderer.buildField(encoder, fieldLook(Math.min(1, due))); renderer.drawView(encoder, view, c, viewOpts(), geo, null, screenSize()) }
       renderer.drawView(encoder, view, c, viewOpts(), geo, p, screenSize())
     }
+    if (view && opts.view !== 'lava') dots.draw(encoder, view, sim, c, dotLook(), geo, { w: canvas.width, h: canvas.height }, p)
     if (p) lastTimed = p.end(encoder)
   }
   function showReadout () {
@@ -1338,8 +1376,9 @@ export async function start () {
     const bpr = Math.ceil(w * 4 / 256) * 256
     const buf = device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
     const enc = device.createCommandEncoder()
-    renderer.buildField(enc, fieldLook())
-    renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo, undefined, screenSize())
+    if (opts.view === 'dots') renderer.drawView(enc, tex.createView(), camera(), { ...viewOpts(), noLava: true }, geo, undefined, screenSize())
+    else { renderer.buildField(enc, fieldLook()); renderer.drawView(enc, tex.createView(), camera(), viewOpts(), geo, undefined, screenSize()) }
+    if (opts.view !== 'lava') dots.draw(enc, tex.createView(), sim, camera(), dotLook(), geo, { w, h })
     enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [w, h])
     device.queue.submit([enc.finish()])
     await buf.mapAsync(GPUMapMode.READ)
