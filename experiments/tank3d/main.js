@@ -24,7 +24,7 @@ const ROOM_DEFAULT = 1.1
 
 const defaults = {
   container: 'tank', // tank or cylinder
-  depth: 0.25, // the tank's depth, of the screen's height
+  depth: 0.5, // the tank's depth, of the screen's height
   fov: 36, // vertical, degrees: the camera is (height / 2) / tan(18 degrees) = 1.54 heights in front of the glass
   cylFov: 24, // the cylinder's own (geometry.js): 36 put the near glass a third as far as the far glass, the lava there in the face
   grain: 100, // particle spacings across the screen's height (the cylinder's height)
@@ -59,9 +59,9 @@ const defaults = {
   cellWall: HEX_DEFAULTS.wall,
   cluster: 7,
   chillCluster: 7,
-  pattern: 'random',
+  pattern: 'spiral', // Robert's defaults of 2026-11-22: Depth z 0.5, spiral, Fire rate 45, Burn 9, Resolution 0.6
   patternSpeed: 1,
-  fireRate: 5, // firings a minute (sim.js FIRE_DEFAULTS rate: Groups 1.25 over Period 15, as random had)
+  fireRate: 45, // firings a minute (sim.js FIRE_DEFAULTS rate: Groups 1.25 over Period 15, as random had)
   chillRate: 8, // chillings a minute (Drops 2 over Period 15, as it was)
   vary: 0,
   cellReach: HEX_DEFAULTS.reach,
@@ -85,7 +85,7 @@ const defaults = {
   // The firing (sim.js): groups (the grid's) or clocks (each pot its own, the 2D lamp's)
   firing: 'groups',
   period: FIRE_DEFAULTS.heatSpots, // the 2D lamp's Heat, seconds
-  duration: FIRE_DEFAULTS.elementLife, // the 2D lamp's Burn, seconds (a life is a third of it to it)
+  duration: 9, // the 2D lamp's Burn, seconds (a life is a third of it to it)
   groups: FIRE_DEFAULTS.groups, // floor groups a period
   drops: FIRE_DEFAULTS.drops, // ceiling groups a period
   spread: FIRE_DEFAULTS.spread, // a group's normal, sd in grid cells (noise: pots.js NOISE_UNIT)
@@ -123,7 +123,7 @@ const defaults = {
   // then Grain, to hold Target fps (Robert: "automatic quality is definitely something we need here.
   // we do have that already on the 2d lamp"); a hand on any of the three turns Auto off, as Pixels
   // does in 2D.
-  resolution: 1,
+  resolution: 0.6,
   upscale: 2,
   // Anti-alias (render.js trace). Robert: "we need some anti-aliasing somehow the choppy edge looks real
   // bad". 0 off (the march's hard cut, stairs at Resolution 1), 1 edges (each edge pixel's coverage from the
