@@ -103,6 +103,13 @@ const defaults = {
   viscosity: SIM_DEFAULTS.viscosity,
   wobble: SIM_DEFAULTS.wobble,
   kick: SIM_DEFAULTS.kick,
+  // Skin: the Kick (the relaxation's push turned into velocity) only on the lava thinner than this share of the
+  // mean density, its surface. 3 is every particle, as it was until 2026-11-22: inside the pool the Kick turned the
+  // cold lava's push back on a heated cell's lava into a velocity that cancelled its rise every step, so the hot
+  // lava waited under the cold until the whole mass floated and lifted it as a slab (Robert's 48k link, Relax: one
+  // 7 cluster's lava, rank order of heights 0.945 to 0.975 kept, 0.4 to 0.7 spacings a second against the 36 its
+  // heat asked for; at 0.9, rho -0.32, 70% of it above the cold lava's middle, the cells keeping 28%)
+  kickSkin: 0.9,
   conduction: SIM_DEFAULTS.conduction,
   near: 1,
   glass: SIM_DEFAULTS.wallNear,
@@ -604,6 +611,7 @@ export async function start () {
   slider('Viscosity', 'viscosity', 0, 100, 1, null, 'Up: thicker, slower, smoother lava; down, runnier and splashier (?viscosity=)')
   slider('Inertia', 'wobble', 0, 2, 0.01, null, 'Up: the lava keeps its motion longer, wobbles and overshoots; 0 it moves only as the heat says (?wobble=)')
   slider('Kick', 'kick', 0, 12, 0.1, null, 'The surface particles\' pull toward their neighbours, a surface tension: up, rounder blobs and beads (?kick=)')
+  slider('Skin', 'kickSkin', 0.5, 3, 0.05, null, 'Which lava takes the Kick, by how crowded it is against the mean: 0.9, its surface only, so the Kick still rounds blobs and beads but hot lava threads up through cold, gathers at the top of the pool and pinches off; up toward 3, the inside too (3 is every particle, as before), and the pool holds a heated cell\'s lava down until the whole mass floats and lifts as a slab (?kickSkin=)')
   slider('Glass', 'glass', 0, 3, 0.05, null, 'The glass\'s push on the lava next to it: up, the lava kept off the glass; 0 the clamp alone (?glass=)')
   slider('Speed', 'pace', 0, 2, 0.05, null, 'Lava time against wall time: up, everything runs faster (more steps a frame, more GPU) (?pace=)')
   slider('Touch', 'touch', 0.02, 0.25, 0.005, null, 'The pointer\'s reach, of the height: up, a drag pushes or heats a wider column (?touch=)')
@@ -774,7 +782,7 @@ export async function start () {
 
   // ---- loop
   const fireOpts = () => ({ reach: opts.cellReach, pattern: opts.pattern, rate: opts.fireRate, chillRate: opts.chillRate, cluster: opts.cluster, chillCluster: opts.chillCluster, vary: opts.vary, mode: opts.firing, heatSpots: opts.period, elementLife: opts.duration, elementRate: opts.pulses, groups: opts.groups, drops: opts.drops, spread: opts.spread, cap: opts.cap, chill: opts.chill })
-  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
+  const simOpts = () => ({ heat: opts.heat, cooling: opts.cooling, gravity: opts.gravity, viscosity: opts.viscosity, wobble: opts.wobble, kick: opts.kick, kickSkin: opts.kickSkin, conduction: opts.conduction, near: opts.near, glass: opts.glass, fire: fireOpts(), hybrid: { on: opts.sim === 'flip', band: opts.band, flip: opts.flip, iters: opts.iters, packing: opts.packing, suck: opts.suck, bandNear: opts.bandNear, fast: opts.fastGrid, bandBy: opts.bandBy, potBulk: opts.potBulk, merge: opts.merge, ratio: opts.mergeRatio, mergeDepth: opts.mergeDepth, mergeHeat: opts.mergeHeat, tier: opts.tier, tierDepth: opts.tierDepth, calm: opts.calm, calmSpeed: opts.calmSpeed, calmShear: opts.calmShear, calmThick: opts.calmThick, walkFuse: opts.walkFuse, walkKV: opts.walkKV, skin: opts.skin, bandIters: opts.bandIters } })
   const debugView = () => (DEBUG_VIEWS[opts.debug] || DEBUG_VIEWS.off)[0]
   const fieldLook = (alpha = 1) => ({ blob: opts.blob, alpha, gravity: sim.gravity * opts.gravity, theme: theme(), iso: opts.iso, beads: opts.beads, floor: opts.dropFloor, smooth: opts.blur, blend: opts.blend, debug: debugView(), flip: opts.sim === 'flip', sparse: opts.sparse, leanSplat: opts.leanSplat, neck: opts.necks, neckN: opts.neckSize })
   const screenSize = () => ({ w: canvas.width, h: canvas.height, scale: opts.resolution })

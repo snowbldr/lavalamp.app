@@ -162,7 +162,7 @@ struct Params {
   reserveCool: f32, glass: f32, suck: f32, restCell: f32,
   hyb: u32, band: u32, flip: f32, packing: f32,
   liquid: f32, fullFrac: f32, omega: f32, gridConduct: f32,
-  pad0: u32, byReach: u32, bandR: f32, potBulk: f32,
+  passes: f32, byReach: u32, bandR: f32, potBulk: f32,
   merge: u32, ratio: u32, mergeDepth: f32, listed: u32,
   nbCap: u32, mergeHeat: f32, walks: u32, skin: f32,
   calm: u32, calmSpeed: f32, calmShear: f32, calmThick: f32,
@@ -900,7 +900,9 @@ fn kick(@builtin(global_invocation_id) id: vec3u) {
   let inTank = F[HOME(i)] < 0.0;
   let wg = wallGap(p);
   let onWall = inTank && wg.w < 2.0;
-  let mean = f32(atomicLoad(&A[MEAN()])) / 64.0 / f32(P.n);
+  // Skin (main.js kickSkin): the Kick only where the lava is thinner than this share of the mean density, its
+  // surface. MEAN sums every density pass of the step, so it is over P.passes
+  let mean = f32(atomicLoad(&A[MEAN()])) / 64.0 / f32(P.n) / P.passes;
   let skin = F[DENS(i)] < P.kickBelow * mean;
   if (P.wobble > 0.0 && P.kick > 0.0 && skin && !onWall) {
     var sum = p - V[PX(i)].xyz;
@@ -987,7 +989,7 @@ fn kickVisc(@builtin(global_invocation_id) id: vec3u) {
   let inTank = home < 0.0;
   let wg = wallGap(p);
   let onWall = inTank && wg.w < 2.0;
-  let mean = f32(atomicLoad(&A[MEAN()])) / 64.0 / f32(P.n);
+  let mean = f32(atomicLoad(&A[MEAN()])) / 64.0 / f32(P.n) / P.passes;
   let kicks = P.wobble > 0.0 && P.kick > 0.0 && F[DENS(i)] < P.kickBelow * mean && !onWall;
   let visc = P.viscosity > 0.0 && P.wobble > 0.0;
   var ksum = p - V[PX(i)].xyz;
@@ -1880,7 +1882,7 @@ fn g2pOne(i: u32) -> bool {
   F[NCOUNT(i)] = 99.0; // the bulk: never a neck
   F[PRESS(i)] = P.stiffness * (d - P.rest);
   F[NEAR(i)] = P.near * w * 0.20944;
-  atomicAdd(&A[MEAN()], u32(d * 64.0 * F[MASS(i)]));
+  atomicAdd(&A[MEAN()], u32(d * 64.0 * F[MASS(i)] * P.passes)); // as often as the band adds itself, once a density pass
   return true;
 }
 `
@@ -2274,12 +2276,14 @@ export function createSim (device, { geo, layout, pool, round, seed = 1 }) {
     pf[24] = d.damp; pf[25] = d.liftCap; pf[26] = geo.refH / 1000 * o.cooling; pf[27] = geo.refH
     pu[28] = frame; pu[29] = lit.length; pu[30] = Math.min(MAX_TOUCHES, touches.length); pu[31] = cells
     pf[32] = Math.min(1, heaterTime / 2); pf[33] = d.floorHeat; pf[34] = d.floorGlow; pf[35] = o.heat * heatUnit
-    pf[36] = d.kickBelow; pf[37] = d.fingerOverride; pu[38] = capacity; pu[39] = layout.nCeil
+    pf[36] = o.kickSkin == null || o.kickSkin >= 3 ? d.kickBelow : o.kickSkin; pf[37] = d.fingerOverride; pu[38] = capacity; pu[39] = layout.nCeil
     pu[40] = layout.nFloor; pf[41] = round ? 1 : 0; pf[42] = geo.kindId; pf[43] = geo.radius || 0
     pf[44] = o.glass; pf[45] = d.wallPull; pf[46] = spacing; pf[47] = geo.span
     pf[48] = d.reserveCooling; pf[49] = d.glassConduction
     const h = { ...HYBRID_DEFAULTS, ...(o.hybrid || {}) }
     pu[52] = h.on ? 1 : 0; pu[53] = Math.round(h.band); pf[54] = h.flip; pf[55] = h.packing
+    // the density passes a step (each adds every band particle to MEAN; g2p adds the bulk as often), for the kick's mean
+    pf[60] = h.on && h.fast ? Math.max(1, Math.min(2, Math.round(h.bandIters))) : 2
     pf[50] = h.suck ? 1 : 0; pf[51] = h.restCell; pf[56] = h.liquid; pf[57] = h.fullFrac; pf[58] = h.omega; pf[59] = h.gridConduct
     if (h.on) pf[11] *= h.bandNear
     pu[53] = Math.max(1, Math.round(h.band)) // by cell (and the divergence's band) in whole cells
